@@ -1,0 +1,103 @@
+/**
+ * Authoritative IST (Asia/Kolkata, UTC+05:30) time utilities.
+ * Never depends on browser clock; supports injectable clock for deterministic tests.
+ */
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+export const systemClock = {
+    now: () => new Date(),
+};
+export function getIstParts(date = systemClock.now()) {
+    const istDate = new Date(date.getTime() + IST_OFFSET_MS);
+    const year = istDate.getUTCFullYear();
+    const month = istDate.getUTCMonth() + 1;
+    const day = istDate.getUTCDate();
+    const hour = istDate.getUTCHours();
+    const minute = istDate.getUTCMinutes();
+    const second = istDate.getUTCSeconds();
+    const pad = (n) => String(n).padStart(2, '0');
+    const dateString = `${year}-${pad(month)}-${pad(day)}`;
+    const hhmm = `${pad(hour)}:${pad(minute)}`;
+    const timeString = `${hhmm}:${pad(second)}`;
+    return {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        dateString,
+        timeString,
+        hhmm,
+        minutesSinceMidnight: hour * 60 + minute,
+    };
+}
+export function getIstDateString(date = systemClock.now()) {
+    return getIstParts(date).dateString;
+}
+export function formatIstIso(date = systemClock.now()) {
+    const p = getIstParts(date);
+    return `${p.dateString}T${p.timeString}+05:30`;
+}
+/**
+ * Constructs a UTC Date object representing a specific IST date and time.
+ */
+export function istToUtcDate(dateString, hhmm, seconds = 0) {
+    const [y, m, d] = dateString.split('-').map(Number);
+    const [hh, mm] = hhmm.split(':').map(Number);
+    const utcMs = Date.UTC(y, m - 1, d, hh, mm, seconds, 0) - IST_OFFSET_MS;
+    return new Date(utcMs);
+}
+/**
+ * Floors a timestamp to the start of its 1-minute candle boundary.
+ */
+export function floorToMinute(date) {
+    return new Date(Math.floor(date.getTime() / 60_000) * 60_000);
+}
+// Strategy time windows in minutes since midnight IST
+export const MARKET_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
+export const SIGNAL_WINDOW_START_MIN = 9 * 60 + 20; // 09:20 IST
+export const SIGNAL_WINDOW_END_MIN = 12 * 60 + 0; // 12:00 IST
+export const FINAL_EXIT_MIN = 15 * 60 + 15; // 15:15 IST
+export const MARKET_CLOSE_MIN = 15 * 60 + 30; // 15:30 IST
+export function isBeforeMarketOpen(date) {
+    return getIstParts(date).minutesSinceMidnight < MARKET_OPEN_MIN;
+}
+export function isMarketOpen(date) {
+    const m = getIstParts(date).minutesSinceMidnight;
+    return m >= MARKET_OPEN_MIN && m <= MARKET_CLOSE_MIN;
+}
+/**
+ * Returns true if a completed candle whose minuteStart is `candleMinuteStart`
+ * falls within the strategy signal detection window 09:20 to 12:00 IST inclusive.
+ */
+export function isCandleInSignalWindow(candleMinuteStart) {
+    const m = getIstParts(candleMinuteStart).minutesSinceMidnight;
+    return m >= SIGNAL_WINDOW_START_MIN && m <= SIGNAL_WINDOW_END_MIN;
+}
+export function isAfterSignalWindow(date) {
+    const p = getIstParts(date);
+    // After 12:01:00 IST, the 12:00 candle has completed
+    return p.minutesSinceMidnight > SIGNAL_WINDOW_END_MIN;
+}
+export function isAtOrAfterFinalExitTime(date) {
+    return getIstParts(date).minutesSinceMidnight >= FINAL_EXIT_MIN;
+}
+/**
+ * Returns true if the given date falls on Saturday (6) or Sunday (0) in IST.
+ */
+export function isWeekendIst(date) {
+    const istDate = new Date(date.getTime() + IST_OFFSET_MS);
+    const dow = istDate.getUTCDay();
+    return dow === 0 || dow === 6;
+}
+/**
+ * Returns true if the given IST date is a valid exchange trading day
+ * (not a weekend and not listed in configured BSE exchange holidays).
+ */
+export function isExchangeTradingDay(date, holidayDates = []) {
+    if (isWeekendIst(date))
+        return false;
+    const dateStr = getIstDateString(date);
+    return !holidayDates.includes(dateStr);
+}
+//# sourceMappingURL=time.js.map

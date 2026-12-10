@@ -1,0 +1,272 @@
+import { prisma } from '../../db/prisma.js';
+import { Decimal } from '../../utils/decimal.js';
+import { getIstDateString } from '../../utils/time.js';
+export const STRATEGY_DOCUMENTED_LOT_SIZE = 20;
+const MONTH_MAP = {
+    JAN: 1,
+    FEB: 2,
+    MAR: 3,
+    APR: 4,
+    MAY: 5,
+    JUN: 6,
+    JUL: 7,
+    AUG: 8,
+    SEP: 9,
+    OCT: 10,
+    NOV: 11,
+    DEC: 12,
+};
+/**
+ * Parses Noren expiry date strings such as "12-DEC-2026" or "2026-12-12" into YYYY-MM-DD.
+ */
+export function parseBrokerExpiryDate(raw) {
+    if (!raw)
+        return null;
+    const trimmed = raw.trim().toUpperCase();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        return trimmed;
+    }
+    const match = trimmed.match(/^(\d{1,2})-([A-Z]{3})-(\d{4})$/);
+    if (!match)
+        return null;
+    const day = Number(match[1]);
+    const month = MONTH_MAP[match[2]];
+    const year = Number(match[3]);
+    if (!month || day < 1 || day > 31)
+        return null;
+    return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+/**
+ * Validates all required fields of a SENSEX option contract before any order is allowed.
+ * Blocks if any field is missing, contradictory, or invalid.
+ */
+export function validateOptionContract(contract, expected) {
+    const errors = [];
+    const today = expected.todayIst ?? getIstDateString();
+    if (!contract) {
+        return {
+            valid: false,
+            errors: ['Option contract is missing.'],
+            lotSizeDiscrepancy: false,
+            expectedLotSize: STRATEGY_DOCUMENTED_LOT_SIZE,
+            actualLotSize: null,
+        };
+    }
+    if (contract.underlying !== 'SENSEX') {
+        errors.push(`Invalid underlying: expected SENSEX, got ${String(contract.underlying)}`);
+    }
+    if (!contract.exchange || contract.exchange !== 'BFO') {
+        errors.push(`Invalid exchange segment: expected BFO, got ${String(contract.exchange)}`);
+    }
+    if (!contract.tradingSymbol || !contract.tradingSymbol.toUpperCase().includes('SENSEX')) {
+        errors.push(`Invalid trading symbol: ${String(contract.tradingSymbol)}`);
+    }
+    if (!contract.token || !String(contract.token).trim()) {
+        errors.push('Instrument token is missing.');
+    }
+    if (contract.optionType !== expected.optionType) {
+        errors.push(`Option type mismatch: expected ${expected.optionType}, got ${String(contract.optionType)}`);
+    }
+    if (contract.strike !== expected.strike || contract.strike % 100 !== 0) {
+        errors.push(`Strike mismatch: expected ${expected.strike}, got ${String(contract.strike)}`);
+    }
+    if (!contract.expiryDate || contract.expiryDate !== expected.expiryDate) {
+        errors.push(`Expiry mismatch: expected ${expected.expiryDate}, got ${String(contract.expiryDate)}`);
+    }
+    if (contract.expiryDate && contract.expiryDate < today) {
+        errors.push(`Contract expiry ${contract.expiryDate} is already expired (today: ${today}).`);
+    }
+    if (!contract.isEnabled) {
+        errors.push('Contract is not enabled for trading.');
+    }
+    if (!contract.lotSize || !Number.isInteger(contract.lotSize) || contract.lotSize <= 0) {
+        errors.push(`Invalid lot size: ${String(contract.lotSize)}`);
+    }
+    if (!contract.tickSize || new Decimal(contract.tickSize).lte(0)) {
+        errors.push(`Invalid tick size: ${String(contract.tickSize)}`);
+    }
+    const actualLotSize = typeof contract.lotSize === 'number' && contract.lotSize > 0 ? contract.lotSize : null;
+    const lotSizeDiscrepancy = actualLotSize !== null && actualLotSize !== STRATEGY_DOCUMENTED_LOT_SIZE;
+    return {
+        valid: errors.length === 0,
+        errors,
+        lotSizeDiscrepancy,
+        expectedLotSize: STRATEGY_DOCUMENTED_LOT_SIZE,
+        actualLotSize,
+    };
+}
+/**
+ * Selects the nearest eligible weekly SENSEX expiry date from verified broker contracts.
+ * Excludes expired contracts (< todayIst) and never assumes calendar dates without broker data.
+ */
+export function selectNearestEligibleWeeklyExpiry(contracts, todayIst = getIstDateString()) {
+    const eligibleExpiries = Array.from(new Set(contracts
+        .filter((c) => c.underlying === 'SENSEX' && c.exchange === 'BFO' && c.isEnabled && c.expiryDate >= todayIst)
+        .map((c) => c.expiryDate))).sort();
+    return eligibleExpiries.length > 0 ? eligibleExpiries[0] : null;
+}
+export class InstrumentMasterService {
+    client;
+    sensexIndex = null;
+    cachedContracts = [];
+    lastRefreshedAt = null;
+    constructor(client) {
+        this.client = client;
+    }
+    getSensexIndex() {
+        return this.sensexIndex;
+    }
+    getCachedContracts() {
+        return this.cachedContracts;
+    }
+    getLastRefreshedAt() {
+        return this.lastRefreshedAt;
+    }
+    /**
+     * Dynamically resolves the BSE SENSEX index token from Zebu SearchScrip.
+     * Never hardcodes the SENSEX token.
+     */
+    async discoverSensexIndex(uid, jKey) {
+        const res = await this.client.searchScrip(uid, 'BSE', 'SENSEX', jKey);
+        if (res.stat !== 'Ok' || !res.values?.length) {
+            throw new Error(`Unable to discover BSE SENSEX index token from Zebu SearchScrip: ${res.emsg ?? 'no results'}`);
+        }
+        const indexMatch = res.values.find((v) => v.exch === 'BSE' &&
+            (v.instname?.toUpperCase() === 'INDEX' || v.tsym.toUpperCase() === 'SENSEX' || v.cname?.toUpperCase() === 'SENSEX')) ?? res.values.find((v) => v.exch === 'BSE' && v.tsym.toUpperCase().includes('SENSEX'));
+        if (!indexMatch || !indexMatch.token) {
+            throw new Error('BSE SENSEX index contract could not be verified from Zebu SearchScrip response.');
+        }
+        this.sensexIndex = {
+            exchange: indexMatch.exch,
+            token: indexMatch.token,
+            tradingSymbol: indexMatch.tsym,
+            name: indexMatch.cname ?? 'SENSEX',
+        };
+        return this.sensexIndex;
+    }
+    /**
+     * Discovers BFO SENSEX weekly option contracts around the given spot price using
+     * Zebu SearchScrip + GetOptionChain + GetSecurityInfo, verifying lot size and tick size.
+     */
+    async refreshSensexOptionChain(uid, jKey, spotPrice, todayIst = getIstDateString()) {
+        const search = await this.client.searchScrip(uid, 'BFO', 'SENSEX', jKey);
+        if (search.stat !== 'Ok' || !search.values?.length) {
+            throw new Error(`Failed to fetch BFO SENSEX option contracts: ${search.emsg ?? 'no results'}`);
+        }
+        const optionItems = search.values.filter((v) => v.exch === 'BFO' && (v.optt === 'CE' || v.optt === 'PE') && v.tsym.toUpperCase().startsWith('SENSEX'));
+        if (optionItems.length === 0) {
+            throw new Error('No BFO SENSEX CE/PE option contracts returned by Zebu SearchScrip.');
+        }
+        // Pick a seed trading symbol for nearest valid expiry to query full option chain around spot
+        const parsedSeed = optionItems
+            .map((item) => ({ item, expiry: parseBrokerExpiryDate(item.exd) }))
+            .filter((x) => Boolean(x.expiry && x.expiry >= todayIst))
+            .sort((a, b) => a.expiry.localeCompare(b.expiry));
+        let chainItems = optionItems;
+        if (parsedSeed.length > 0) {
+            const nearestSeed = parsedSeed[0].item;
+            const chainRes = await this.client.getOptionChain(uid, 'BFO', nearestSeed.tsym, String(Math.round(spotPrice / 100) * 100), 10, jKey);
+            if (chainRes.stat === 'Ok' && chainRes.values?.length) {
+                chainItems = chainRes.values;
+            }
+        }
+        const verified = [];
+        for (const item of chainItems) {
+            if (item.exch !== 'BFO' || (item.optt !== 'CE' && item.optt !== 'PE'))
+                continue;
+            const strike = Number(item.strprc);
+            if (!Number.isFinite(strike) || strike <= 0)
+                continue;
+            let expiryDate = parseBrokerExpiryDate(item.exd);
+            let lotSize = item.ls ? Number(item.ls) : 0;
+            let tickSize = item.ti ? new Decimal(item.ti) : new Decimal(0);
+            // Verify missing metadata via GetSecurityInfo
+            if (!expiryDate || !lotSize || tickSize.lte(0)) {
+                const info = await this.client.getSecurityInfo(uid, item.exch, item.token, jKey);
+                if (info.stat === 'Ok') {
+                    expiryDate = expiryDate ?? parseBrokerExpiryDate(info.exd);
+                    if (!lotSize && info.ls)
+                        lotSize = Number(info.ls);
+                    if (tickSize.lte(0) && info.ti)
+                        tickSize = new Decimal(info.ti);
+                }
+            }
+            if (!expiryDate || expiryDate < todayIst || !lotSize || tickSize.lte(0)) {
+                continue;
+            }
+            const contract = {
+                underlying: 'SENSEX',
+                exchange: item.exch,
+                token: item.token,
+                tradingSymbol: item.tsym,
+                optionType: item.optt,
+                strike,
+                expiryDate,
+                isWeekly: true,
+                lotSize,
+                tickSize,
+                isEnabled: true,
+                verifiedAt: new Date(),
+            };
+            const saved = await prisma.optionContracts.upsert({
+                where: { tradingSymbol: contract.tradingSymbol },
+                create: {
+                    underlying: contract.underlying,
+                    exchange: contract.exchange,
+                    token: contract.token,
+                    tradingSymbol: contract.tradingSymbol,
+                    optionType: contract.optionType,
+                    strike: contract.strike,
+                    expiryDate: contract.expiryDate,
+                    isWeekly: contract.isWeekly,
+                    lotSize: contract.lotSize,
+                    tickSize: contract.tickSize.toFixed(4),
+                    isEnabled: contract.isEnabled,
+                    verifiedAt: contract.verifiedAt,
+                },
+                update: {
+                    token: contract.token,
+                    lotSize: contract.lotSize,
+                    tickSize: contract.tickSize.toFixed(4),
+                    isEnabled: contract.isEnabled,
+                    verifiedAt: contract.verifiedAt,
+                },
+            });
+            contract.id = saved.id;
+            verified.push(contract);
+        }
+        this.cachedContracts = verified;
+        this.lastRefreshedAt = new Date();
+        const nearestExpiry = selectNearestEligibleWeeklyExpiry(verified, todayIst);
+        const sample = verified.find((c) => c.expiryDate === nearestExpiry);
+        return {
+            contracts: verified,
+            nearestExpiry,
+            lotSize: sample?.lotSize ?? null,
+        };
+    }
+    /**
+     * Finds a verified CE or PE contract for the specified strike and nearest eligible weekly expiry.
+     */
+    findContract(optionType, strike, todayIst = getIstDateString()) {
+        const nearestExpiry = selectNearestEligibleWeeklyExpiry(this.cachedContracts, todayIst);
+        if (!nearestExpiry) {
+            return { contract: null, nearestExpiry: null };
+        }
+        const contract = this.cachedContracts.find((c) => c.underlying === 'SENSEX' &&
+            c.exchange === 'BFO' &&
+            c.optionType === optionType &&
+            c.strike === strike &&
+            c.expiryDate === nearestExpiry &&
+            c.isEnabled) ?? null;
+        return { contract, nearestExpiry };
+    }
+    /**
+     * Used in tests or offline initialization to load pre-verified contracts.
+     */
+    setContractsForTesting(contracts) {
+        this.cachedContracts = contracts;
+        this.lastRefreshedAt = new Date();
+    }
+}
+//# sourceMappingURL=instrumentMaster.js.map

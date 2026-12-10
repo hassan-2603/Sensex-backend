@@ -1,0 +1,681 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// ENUMS
+// ============================================================================
+
+enum TradingMode {
+  PAPER
+  LIVE_MANUAL
+  LIVE_AUTO
+}
+
+enum StrategyStatus {
+  WAITING_FOR_MARKET_OPEN
+  WAITING_FOR_SIGNAL
+  CE_SIGNAL_DETECTED
+  PE_SIGNAL_DETECTED
+  CONTRACT_VALIDATION
+  ENTRY_ORDER_PENDING
+  POSITION_OPEN
+  INITIAL_SL_ACTIVE
+  BREAKEVEN_ACTIVE
+  EXIT_ORDER_PENDING
+  TRADE_CLOSED
+  NO_TRADE_TODAY
+  DAILY_TRADE_LIMIT_REACHED
+  BROKER_DISCONNECTED
+  MARKET_DATA_STALE
+  RECONCILIATION_REQUIRED
+  EMERGENCY_STOP
+}
+
+enum ParityStrikePolicy {
+  FIXED_0915_ATM
+  DYNAMIC_ATM_PER_MINUTE
+}
+
+enum ExecutionOrderPolicy {
+  MARKETABLE_LIMIT_WITH_MARKET_FALLBACK
+  MARKET_ONLY
+  LIMIT_ONLY
+}
+
+enum OptionType {
+  CE
+  PE
+}
+
+enum OrderSide {
+  BUY
+  SELL
+}
+
+enum OrderStatus {
+  CREATED
+  PENDING
+  OPEN
+  PARTIALLY_FILLED
+  COMPLETE
+  REJECTED
+  CANCELLED
+  TIMEOUT_RECONCILING
+  FAILED
+}
+
+enum ExitReason {
+  INITIAL_STOP_LOSS
+  BREAKEVEN_STOP_LOSS
+  TIME_EXIT_15_15
+  MANUAL_CLOSE
+  EMERGENCY_CLOSE
+}
+
+enum RiskSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+enum LogLevel {
+  INFO
+  SUCCESS
+  WARNING
+  ERROR
+  CRITICAL
+}
+
+enum AllocationMode {
+  FIXED_LOTS
+  FIXED_PREMIUM
+}
+
+enum AllocationValidationStatus {
+  ALLOCATION_VALID
+  INSUFFICIENT_CAPITAL
+  INVALID_LOT_COUNT
+  CONTRACT_INFORMATION_UNAVAILABLE
+  BROKER_FUNDS_UNAVAILABLE
+  ALLOCATION_MODE_NOT_SELECTED
+}
+
+enum CalendarTradeStatus {
+  PROFIT
+  LOSS
+  NO_TRADE
+  BLOCKED
+  PARTIAL_OR_UNRESOLVED
+}
+
+// ============================================================================
+// 1. BROKER CREDENTIALS (Encrypted at rest)
+// ============================================================================
+
+model BrokerCredentials {
+  id                  String          @id @default(cuid())
+  brokerName          String          @default("ZEBU_MYNT")
+  clientId            String          @unique
+  encryptedPassword   String
+  encryptedApiKey     String
+  encryptedVendorCode String
+  encryptedTotpSecret String?
+  totpMode            String          @default("SECRET") // "SECRET" | "MANUAL_OTP"
+  imei                String          @default("sensex-platform-server-01")
+  isActive            Boolean         @default(true)
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+  sessions            BrokerSessions[]
+}
+
+// ============================================================================
+// 2. BROKER SESSIONS
+// ============================================================================
+
+model BrokerSessions {
+  id                     String            @id @default(cuid())
+  credentialId           String
+  credential             BrokerCredentials @relation(fields: [credentialId], references: [id], onDelete: Cascade)
+  clientId               String
+  accountId              String
+  brokerName             String            @default("ZEBU_MYNT")
+  encryptedSessionToken  String
+  enabledExchanges       String[]
+  availableProductTypes  String[]
+  availableMargin        Decimal?          @db.Decimal(18, 4)
+  connectionStatus       String            @default("DISCONNECTED") // CONNECTED | DISCONNECTED | AUTHENTICATION_REQUIRED
+  authenticatedAt        DateTime          @default(now())
+  lastVerifiedAt         DateTime          @default(now())
+  expiresAt              DateTime?
+  isActive               Boolean           @default(true)
+  createdAt              DateTime          @default(now())
+  updatedAt              DateTime          @updatedAt
+
+  @@index([clientId, isActive])
+}
+
+// ============================================================================
+// 3. STRATEGY CONFIGURATIONS
+// ============================================================================
+
+model StrategyConfigurations {
+  id                         String               @id @default(cuid())
+  strategyId                 String               @unique @default("SENSEX_MOMENTUM_V1")
+  name                       String               @default("SENSEX Momentum Options")
+  tradingMode                TradingMode          @default(PAPER)
+  parityStrikePolicy         ParityStrikePolicy   @default(FIXED_0915_ATM)
+  parityPolicyConfirmed      Boolean              @default(false)
+  parityPolicyConfirmedAt    DateTime?
+  lotSizeConfirmed           Boolean              @default(false)
+  confirmedLotSize           Int?
+  numberOfLots               Int                  @default(1)
+  maxQuantityLimit           Int                  @default(200)
+  maxDailyLossLimit          Decimal              @default(10000) @db.Decimal(18, 4)
+  maxOrderValueLimit         Decimal              @default(250000) @db.Decimal(18, 4)
+  productType                String               @default("M") // M = NRML/Margin, I = MIS/Intraday
+  executionOrderPolicy       ExecutionOrderPolicy @default(MARKETABLE_LIMIT_WITH_MARKET_FALLBACK)
+  marketableLimitBufferPct   Decimal              @default(1.0) @db.Decimal(6, 4)
+  newEntriesEnabled          Boolean              @default(true)
+  emergencyStopActive        Boolean              @default(false)
+  liveAutoConfirmedAt        DateTime?
+  liveAutoConfirmedAccountId String?
+  createdAt                  DateTime             @default(now())
+  updatedAt                  DateTime             @updatedAt
+}
+
+// ============================================================================
+// 4. TRADING DAYS
+// ============================================================================
+
+model TradingDays {
+  id                  String                    @id @default(cuid())
+  tradingDate         String                    @unique // YYYY-MM-DD in Asia/Kolkata
+  dayOpenSynthetic    Decimal?                  @db.Decimal(18, 4)
+  dayOpenActualIndex  Decimal?                  @db.Decimal(18, 4)
+  ceTrigger           Decimal?                  @db.Decimal(18, 4)
+  peTrigger           Decimal?                  @db.Decimal(18, 4)
+  parityStrike        Int?
+  parityExpiry        String?
+  tradeTaken          Boolean                   @default(false)
+  noTradeMarked       Boolean                   @default(false)
+  createdAt           DateTime                  @default(now())
+  updatedAt           DateTime                  @updatedAt
+  candles             MarketCandles[]
+  syntheticSnapshots  SyntheticIndexSnapshots[]
+  signals             TradingSignals[]
+  orders              Orders[]
+  positions           Positions[]
+  strategyStates      StrategyState[]
+  dailyPerformance    DailyPerformance?
+  capitalSnapshot     DailyCapitalSnapshot?
+  tradeCalendar       TradeCalendar?
+  dailyTradeRecord    DailyTradeRecord?
+}
+
+// ============================================================================
+// 5. MARKET CANDLES (1-minute IST candles)
+// ============================================================================
+
+model MarketCandles {
+  id            String      @id @default(cuid())
+  tradingDayId  String
+  tradingDay    TradingDays @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
+  seriesType    String      // "ACTUAL_SENSEX" | "SYNTHETIC_SENSEX" | "OPTION_CE" | "OPTION_PE"
+  exchange      String
+  token         String
+  tradingSymbol String
+  minuteStart   DateTime    // UTC timestamp aligned to IST minute boundary
+  open          Decimal     @db.Decimal(18, 4)
+  high          Decimal     @db.Decimal(18, 4)
+  low           Decimal     @db.Decimal(18, 4)
+  close         Decimal     @db.Decimal(18, 4)
+  volume        BigInt      @default(0)
+  isComplete    Boolean     @default(false)
+  source        String      @default("LIVE_WS") // LIVE_WS | HISTORICAL_TPSERIES
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  @@unique([seriesType, token, minuteStart])
+  @@index([tradingDayId, seriesType, minuteStart])
+}
+
+// ============================================================================
+// 6. MARKET TICKS
+// ============================================================================
+
+model MarketTicks {
+  id                String   @id @default(cuid())
+  exchange          String
+  token             String
+  tradingSymbol     String?
+  ltp               Decimal  @db.Decimal(18, 4)
+  open              Decimal? @db.Decimal(18, 4)
+  high              Decimal? @db.Decimal(18, 4)
+  low               Decimal? @db.Decimal(18, 4)
+  prevClose         Decimal? @db.Decimal(18, 4)
+  volume            BigInt?
+  exchangeTimestamp DateTime
+  receivedAt        DateTime @default(now())
+
+  @@index([exchange, token, exchangeTimestamp])
+}
+
+// ============================================================================
+// 7. SYNTHETIC INDEX SNAPSHOTS
+// ============================================================================
+
+model SyntheticIndexSnapshots {
+  id              String      @id @default(cuid())
+  tradingDayId    String
+  tradingDay      TradingDays @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
+  minuteTimestamp DateTime
+  strike          Int
+  expiry          String
+  ceToken         String
+  peToken         String
+  ceLtp           Decimal     @db.Decimal(18, 4)
+  peLtp           Decimal     @db.Decimal(18, 4)
+  ceTimestamp     DateTime
+  peTimestamp     DateTime
+  skewMs          Int
+  syntheticValue  Decimal     @db.Decimal(18, 4) // CE - PE + Strike
+  actualSensexLtp Decimal?    @db.Decimal(18, 4)
+  policyUsed      ParityStrikePolicy
+  createdAt       DateTime    @default(now())
+
+  @@index([tradingDayId, minuteTimestamp])
+}
+
+// ============================================================================
+// 8. TRADING SIGNALS
+// ============================================================================
+
+model TradingSignals {
+  id                  String      @id @default(cuid())
+  strategyId          String      @default("SENSEX_MOMENTUM_V1")
+  tradingDayId        String
+  tradingDay          TradingDays @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
+  tradingDate         String
+  signalType          OptionType  // CE or PE
+  candleMinuteStart   DateTime
+  candleCloseSynthetic Decimal    @db.Decimal(18, 4)
+  triggerLevel        Decimal     @db.Decimal(18, 4)
+  dayOpenSynthetic    Decimal     @db.Decimal(18, 4)
+  actualSensexAtSignal Decimal?   @db.Decimal(18, 4)
+  calculatedAtmStrike Int
+  selectedContractId  String?
+  selectedContract    OptionContracts? @relation(fields: [selectedContractId], references: [id])
+  accepted            Boolean     @default(false)
+  approvedByUser      Boolean     @default(false) // Used in LIVE_MANUAL mode
+  rejectionReason     String?
+  detectedAt          DateTime    @default(now())
+  orders              Orders[]
+
+  @@index([tradingDate, accepted])
+}
+
+// ============================================================================
+// 9. OPTION CONTRACTS
+// ============================================================================
+
+model OptionContracts {
+  id            String           @id @default(cuid())
+  underlying    String           @default("SENSEX")
+  exchange      String           @default("BFO")
+  token         String
+  tradingSymbol String           @unique
+  optionType    OptionType
+  strike        Int
+  expiryDate    String           // YYYY-MM-DD
+  isWeekly      Boolean          @default(true)
+  lotSize       Int
+  tickSize      Decimal          @db.Decimal(10, 4)
+  isEnabled     Boolean          @default(true)
+  verifiedAt    DateTime         @default(now())
+  signals       TradingSignals[]
+  orders        Orders[]
+  positions     Positions[]
+
+  @@unique([exchange, token])
+  @@index([underlying, expiryDate, strike, optionType])
+}
+
+// ============================================================================
+// 10. ORDERS
+// ============================================================================
+
+model Orders {
+  id                  String           @id @default(cuid())
+  idempotencyKey      String           @unique
+  strategyId          String           @default("SENSEX_MOMENTUM_V1")
+  tradingDayId        String
+  tradingDay          TradingDays      @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
+  tradingDate         String
+  signalId            String?
+  signal              TradingSignals?  @relation(fields: [signalId], references: [id])
+  contractId          String?
+  contract            OptionContracts? @relation(fields: [contractId], references: [id])
+  tradingMode         TradingMode
+  isSimulated         Boolean          @default(false)
+  brokerTradingSymbol String
+  instrumentToken     String
+  exchange            String
+  optionType          OptionType
+  strike              Int
+  expiry              String
+  transactionType     OrderSide
+  productType         String           @default("M")
+  priceType           String           @default("LMT")
+  requestedPrice      Decimal?         @db.Decimal(18, 4)
+  requestedQuantity   Int
+  filledQuantity      Int              @default(0)
+  pendingQuantity     Int              @default(0)
+  averageFillPrice    Decimal?         @db.Decimal(18, 4)
+  brokerOrderId       String?          @unique
+  status              OrderStatus      @default(CREATED)
+  purpose             String           // ENTRY | EXIT_INITIAL_SL | EXIT_BREAKEVEN | EXIT_TIME_15_15 | EXIT_MANUAL
+  rejectionReason     String?
+  rawBrokerResponse   Json?
+  submittedAt         DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+  fills               OrderFills[]
+
+  @@index([tradingDate, status])
+  @@index([brokerOrderId])
+}
+
+// ============================================================================
+// 11. ORDER FILLS
+// ============================================================================
+
+model OrderFills {
+  id            String   @id @default(cuid())
+  orderId       String
+  order         Orders   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  brokerTradeId String?  @unique
+  fillQuantity  Int
+  fillPrice     Decimal  @db.Decimal(18, 4)
+  fillTimestamp DateTime
+  isSimulated   Boolean  @default(false)
+  createdAt     DateTime @default(now())
+
+  @@index([orderId])
+}
+
+// ============================================================================
+// 12. POSITIONS
+// ============================================================================
+
+model Positions {
+  id                    String           @id @default(cuid())
+  strategyId            String           @default("SENSEX_MOMENTUM_V1")
+  tradingDayId          String
+  tradingDay            TradingDays      @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
+  tradingDate           String
+  contractId            String?
+  contract              OptionContracts? @relation(fields: [contractId], references: [id])
+  tradingMode           TradingMode
+  isSimulated           Boolean          @default(false)
+  exchange              String
+  token                 String
+  tradingSymbol         String
+  optionType            OptionType
+  strike                Int
+  expiry                String
+  lotSize               Int
+  lots                  Int
+  openQuantity          Int
+  totalEntryQuantity    Int
+  averageEntryPrice     Decimal          @db.Decimal(18, 4)
+  initialStopLoss       Decimal          @db.Decimal(18, 4)
+  activeStopLoss        Decimal          @db.Decimal(18, 4)
+  breakevenTriggerPrice Decimal          @db.Decimal(18, 4)
+  breakevenActivated    Boolean          @default(false)
+  breakevenActivatedAt  DateTime?
+  lastOptionLtp         Decimal?         @db.Decimal(18, 4)
+  averageExitPrice      Decimal?         @db.Decimal(18, 4)
+  exitReason            ExitReason?
+  grossPnl              Decimal?         @db.Decimal(18, 4)
+  estimatedCharges      Decimal?         @db.Decimal(18, 4)
+  netPnl                Decimal?         @db.Decimal(18, 4)
+  isOpen                Boolean          @default(true)
+  openedAt              DateTime         @default(now())
+  closedAt              DateTime?
+  updatedAt             DateTime         @updatedAt
+
+  @@index([tradingDate, isOpen])
+}
+
+// ============================================================================
+// 13. STRATEGY STATE (Authoritative persisted state + execution lock)
+// ============================================================================
+
+model StrategyState {
+  id                     String         @id @default(cuid())
+  strategyId             String         @unique @default("SENSEX_MOMENTUM_V1")
+  tradingDayId           String?
+  tradingDay             TradingDays?   @relation(fields: [tradingDayId], references: [id])
+  tradingDate            String
+  status                 StrategyStatus @default(WAITING_FOR_MARKET_OPEN)
+  dailyLocked            Boolean        @default(false)
+  reconciliationRequired Boolean        @default(false)
+  reconciliationMessage  String?
+  activePositionId       String?
+  activeSignalId         String?
+  executionLockOwner     String?
+  executionLockExpiresAt DateTime?
+  lastTickAt             DateTime?
+  lastHeartbeatAt        DateTime       @default(now())
+  updatedAt              DateTime       @updatedAt
+}
+
+// ============================================================================
+// 14. RISK EVENTS
+// ============================================================================
+
+model RiskEvents {
+  id          String       @id @default(cuid())
+  strategyId  String       @default("SENSEX_MOMENTUM_V1")
+  tradingDate String
+  eventType   String       // BROKER_DISCONNECT | STALE_FEED | POSITION_MISMATCH | EXIT_REJECTED | LOT_SIZE_MISMATCH | MAX_LOSS | EMERGENCY_STOP
+  severity    RiskSeverity
+  message     String
+  metadata    Json?
+  resolved    Boolean      @default(false)
+  resolvedAt  DateTime?
+  createdAt   DateTime     @default(now())
+
+  @@index([tradingDate, severity, resolved])
+}
+
+// ============================================================================
+// 15. EXECUTION LOGS
+// ============================================================================
+
+model ExecutionLogs {
+  id          String   @id @default(cuid())
+  strategyId  String   @default("SENSEX_MOMENTUM_V1")
+  tradingDate String
+  level       LogLevel
+  category    String   // AUTH | MARKET | SIGNAL | CONTRACT | ORDER | FILL | STOPLOSS | BREAKEVEN | EXIT | RECONCILIATION | SYSTEM
+  message     String
+  details     Json?
+  createdAt   DateTime @default(now())
+
+  @@index([tradingDate, createdAt])
+}
+
+// ============================================================================
+// 16. DAILY PERFORMANCE
+// ============================================================================
+
+model DailyPerformance {
+  id             String      @id @default(cuid())
+  tradingDayId   String      @unique
+  tradingDay     TradingDays @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
+  tradingDate    String      @unique
+  tradingMode    TradingMode
+  isSimulated    Boolean     @default(false)
+  totalTrades    Int         @default(0)
+  winningTrades  Int         @default(0)
+  losingTrades   Int         @default(0)
+  grossPnl       Decimal     @default(0) @db.Decimal(18, 4)
+  totalCharges   Decimal     @default(0) @db.Decimal(18, 4)
+  netPnl         Decimal     @default(0) @db.Decimal(18, 4)
+  maxDrawdown    Decimal     @default(0) @db.Decimal(18, 4)
+  updatedAt      DateTime    @updatedAt
+}
+
+// ============================================================================
+// 17. SYSTEM HEALTH
+// ============================================================================
+
+model SystemHealth {
+  id                     String   @id @default("PRIMARY")
+  brokerConnected        Boolean  @default(false)
+  marketWsConnected      Boolean  @default(false)
+  marketFeedStale        Boolean  @default(true)
+  reconciliationHealthy  Boolean  @default(true)
+  serverTimeIst          String
+  lastMarketTickAt       DateTime?
+  lastReconciliationAt   DateTime?
+  uptimeSeconds          Int      @default(0)
+  updatedAt              DateTime @updatedAt
+}
+
+// ============================================================================
+// 18. CAPITAL CONFIGURATION (Allocation Mode & Session Lock)
+// ============================================================================
+
+model CapitalConfiguration {
+  id                String          @id @default(cuid())
+  strategyId        String          @unique @default("SENSEX_MOMENTUM_V1")
+  allocationMode    AllocationMode?
+  capitalPercentage Decimal?        @db.Decimal(8, 4)
+  fixedLots         Int?
+  paperStartingCap  Decimal         @default(500000) @db.Decimal(18, 4)
+  isConfirmed       Boolean         @default(false)
+  confirmedAt       DateTime?
+  lockedForSession  Boolean         @default(false)
+  lockedTradingDate String?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+}
+
+// ============================================================================
+// 19. DAILY CAPITAL SNAPSHOT (Immutable Starting Capital per Trading Day)
+// ============================================================================
+
+model DailyCapitalSnapshot {
+  id                String         @id @default(cuid())
+  tradingDayId      String         @unique
+  tradingDay        TradingDays    @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
+  tradingDate       String         @unique // YYYY-MM-DD in Asia/Kolkata
+  startingCapital   Decimal        @db.Decimal(18, 4)
+  availableFunds    Decimal        @db.Decimal(18, 4)
+  existingExposure  Decimal        @default(0) @db.Decimal(18, 4)
+  allocatedCapital  Decimal        @db.Decimal(18, 4)
+  reservedCapital   Decimal        @default(0) @db.Decimal(18, 4)
+  actualCapitalUsed Decimal        @default(0) @db.Decimal(18, 4)
+  remainingCapital  Decimal        @db.Decimal(18, 4)
+  allocationMode    AllocationMode
+  capitalPercentage Decimal        @db.Decimal(8, 4)
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  @@index([tradingDate])
+}
+
+// ============================================================================
+// 20. TRADE CALENDAR (Daily Outcome Index for Calendar Navigation)
+// ============================================================================
+
+model TradeCalendar {
+  id              String              @id @default(cuid())
+  tradingDayId    String              @unique
+  tradingDay      TradingDays         @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
+  tradingDate     String              @unique // YYYY-MM-DD in Asia/Kolkata
+  strategyStatus  StrategyStatus      @default(WAITING_FOR_MARKET_OPEN)
+  tradeStatus     CalendarTradeStatus @default(NO_TRADE)
+  signalDirection OptionType?
+  netPnl          Decimal             @default(0) @db.Decimal(18, 4)
+  noTradeReason   String?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@index([tradingDate, tradeStatus])
+}
+
+// ============================================================================
+// 21. DAILY TRADE RECORD (Full Historical Daily Audit — 1 Trade/Day Enforced)
+// ============================================================================
+
+model DailyTradeRecord {
+  id                   String      @id @default(cuid())
+  tradingDayId         String      @unique
+  tradingDay           TradingDays @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
+  tradingDate          String      @unique // YYYY-MM-DD in Asia/Kolkata (enforces 1 record per day)
+  signalDetails        Json?
+  contractDetails      Json?
+  orderId              String?
+  brokerOrderId        String?
+  requestedLots        Int         @default(0)
+  requestedQuantity    Int         @default(0)
+  filledLots           Int         @default(0)
+  filledQuantity       Int         @default(0)
+  entryPremium         Decimal?    @db.Decimal(18, 4)
+  averageEntryPrice    Decimal?    @db.Decimal(18, 4)
+  exitPremium          Decimal?    @db.Decimal(18, 4)
+  entryTimestamp       DateTime?
+  exitTimestamp        DateTime?
+  initialStopLoss      Decimal?    @db.Decimal(18, 4)
+  breakevenPrice       Decimal?    @db.Decimal(18, 4)
+  breakevenTimestamp   DateTime?
+  finalStopLoss        Decimal?    @db.Decimal(18, 4)
+  grossPnl             Decimal?    @db.Decimal(18, 4)
+  brokerage            Decimal?    @db.Decimal(18, 4)
+  exchangeCharges      Decimal?    @db.Decimal(18, 4)
+  taxes                Decimal?    @db.Decimal(18, 4)
+  otherCharges         Decimal?    @db.Decimal(18, 4)
+  totalCharges         Decimal?    @db.Decimal(18, 4)
+  netPnl               Decimal?    @db.Decimal(18, 4)
+  returnOnAllocatedPct Decimal?    @db.Decimal(10, 4)
+  returnOnStartingPct  Decimal?    @db.Decimal(10, 4)
+  exitReason           ExitReason?
+  createdAt            DateTime    @default(now())
+  updatedAt            DateTime    @updatedAt
+
+  @@index([tradingDate])
+}
+
+// ============================================================================
+// 22. CAPITAL ALLOCATION AUDIT (Every Allocation Calculation & Decision)
+// ============================================================================
+
+model CapitalAllocationAudit {
+  id                String                     @id @default(cuid())
+  tradingDate       String                     // YYYY-MM-DD in Asia/Kolkata
+  allocationMode    AllocationMode
+  startingCapital   Decimal                    @db.Decimal(18, 4)
+  availableFunds    Decimal                    @db.Decimal(18, 4)
+  capitalPercentage Decimal                    @db.Decimal(8, 4)
+  allocationLimit   Decimal                    @db.Decimal(18, 4)
+  optionPremium     Decimal?                   @db.Decimal(18, 4)
+  lotSize           Int?
+  requestedLots     Int                        @default(0)
+  approvedLots      Int                        @default(0)
+  estimatedCost     Decimal                    @default(0) @db.Decimal(18, 4)
+  estimatedCharges  Decimal                    @default(0) @db.Decimal(18, 4)
+  actualCost        Decimal?                   @db.Decimal(18, 4)
+  validationStatus  AllocationValidationStatus
+  rejectionReason   String?
+  createdAt         DateTime                   @default(now())
+
+  @@index([tradingDate, createdAt])
+}
