@@ -410,7 +410,7 @@ export class SensexStrategyEngine extends EventEmitter {
 
   /**
    * Executes Monday-Friday scheduled Zebu broker tasks on the 1-second IST clock:
-   * 1. Primary auto-login at 08:45 AM IST (plus one-time test trigger on 2026-12-21 at 01:15 IST)
+   * 1. Primary auto-login at 08:45 AM IST (only when QuickAuth TOTP credentials are configured and not already connected)
    * 2. Every-5-minute failure retry loop from 08:50 to 15:55 IST when primary login failed
    * 3. Auto /Limits margin refresh & WS broadcast every 5 minutes (08:50-15:25 IST, sec >= 10)
    * 4. Market-open 09:15 IST feed + TPSeries backfill sync
@@ -419,31 +419,33 @@ export class SensexStrategyEngine extends EventEmitter {
     if (isWeekendIst(now)) return;
 
     const isPrimaryMorningSlot = ist.hour === 8 && ist.minute === 45;
-    const isOneTimeTestSlot = today === '2026-12-21' && ist.hour === 1 && ist.minute === 15;
 
-    if (isPrimaryMorningSlot || isOneTimeTestSlot) {
+    if (isPrimaryMorningSlot) {
       const slotKey = `${today}:${ist.hhmm}`;
       if (this.lastAutoLoginSlotKey !== slotKey && !this.autoLoginInFlight) {
         this.lastAutoLoginSlotKey = slotKey;
-        this.autoLoginPendingForDate = today;
-        await this.executeScheduledAutoLogin(isOneTimeTestSlot ? 'IST_01:15_TEST' : 'IST_08:45', today);
-        return;
+        if (this.zebuAccount.getActiveSession()) {
+          this.autoLoginPendingForDate = null;
+        } else {
+          const canAutoLogin = (await this.zebuAccount.hasAutoLoginCredentials?.()) ?? true;
+          if (canAutoLogin) {
+            this.autoLoginPendingForDate = today;
+            await this.executeScheduledAutoLogin('IST_08:45', today);
+            return;
+          }
+        }
       }
     }
 
-    // 5-minute retry loop only when today's scheduled login set autoLoginPendingForDate
+    // 5-minute retry loop only when today's scheduled 08:45 login failed (never after manual disconnect)
     if (this.autoLoginPendingForDate === today && !this.autoLoginInFlight) {
       if (this.zebuAccount.getActiveSession()) {
         this.autoLoginPendingForDate = null;
       } else {
         const inMorningRetryWindow =
           ist.minutesSinceMidnight >= 8 * 60 + 50 && ist.minutesSinceMidnight <= 15 * 60 + 55;
-        const inTestRetryWindow =
-          today === '2026-12-21' &&
-          ist.minutesSinceMidnight >= 1 * 60 + 20 &&
-          ist.minutesSinceMidnight <= 15 * 60 + 55;
 
-        if ((inMorningRetryWindow || inTestRetryWindow) && ist.minute % 5 === 0) {
+        if (inMorningRetryWindow && ist.minute % 5 === 0) {
           const retrySlot = `${today}:${ist.hhmm}`;
           if (this.lastAutoLoginSlotKey !== retrySlot) {
             this.lastAutoLoginSlotKey = retrySlot;

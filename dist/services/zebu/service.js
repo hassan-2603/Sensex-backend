@@ -91,6 +91,16 @@ export class ZebuAccountService {
         };
     }
     /**
+     * Returns true if encrypted credentials with a Base32 TOTP secret are configured for QuickAuth auto-login.
+     */
+    async hasAutoLoginCredentials() {
+        const cred = await prisma.brokerCredentials.findFirst({
+            where: { isActive: true, totpMode: 'SECRET', encryptedTotpSecret: { not: null } },
+            select: { id: true },
+        });
+        return Boolean(cred);
+    }
+    /**
      * Authenticates using encrypted PostgreSQL credentials and live RFC 6238 TOTP.
      */
     async autoLoginFromSavedCredentials(triggerReason = 'SCHEDULED') {
