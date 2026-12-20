@@ -125,6 +125,9 @@ export class CapitalService {
         if (!funds.verified || !funds.startingCapital || !funds.availableFunds) {
             throw new Error(funds.reason ?? 'Cannot start automation: Account balance or available funds cannot be verified.');
         }
+        if (funds.startingCapital.lte(0) || funds.availableFunds.lte(0)) {
+            throw new Error('Cannot start automation: Live Zebu available balance is ₹0. Wait for Zebu morning BOD margin to load, click Refresh Margin, and try again.');
+        }
         const tradingDay = await prisma.tradingDays.upsert({
             where: { tradingDate },
             create: { tradingDate },
@@ -132,16 +135,16 @@ export class CapitalService {
         });
         const pct = new Decimal(capCfg.capitalPercentage.toString());
         const existingSnapshot = await prisma.dailyCapitalSnapshot.findUnique({ where: { tradingDate } });
-        // Preserve immutable startingCapital if snapshot already exists for today
-        const startingCapital = existingSnapshot
-            ? new Decimal(existingSnapshot.startingCapital.toString())
-            : funds.startingCapital;
+        // Preserve immutable positive startingCapital if snapshot already exists for today; replace if previous snapshot was ₹0
+        const existingStart = existingSnapshot ? new Decimal(existingSnapshot.startingCapital.toString()) : new Decimal(0);
+        const startingCapital = existingStart.gt(0) ? existingStart : funds.startingCapital;
         const allocatedCapital = calculateAllocatedCapital(startingCapital, pct);
         const snapshot = await prisma.$transaction(async (tx) => {
             const snap = existingSnapshot
                 ? await tx.dailyCapitalSnapshot.update({
                     where: { tradingDate },
                     data: {
+                        startingCapital: startingCapital.toFixed(4),
                         availableFunds: funds.availableFunds.toFixed(4),
                         allocatedCapital: allocatedCapital.toFixed(4),
                         remainingCapital: allocatedCapital.minus(new Decimal(existingSnapshot.actualCapitalUsed.toString())).toFixed(4),

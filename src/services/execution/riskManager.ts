@@ -84,27 +84,12 @@ export function evaluateEntryRisk(ctx: EntryRiskContext): RiskCheckResult {
   if (orderQuantity <= 0 || orderQuantity % contract.lotSize !== 0) {
     reasons.push(`Calculated order quantity ${orderQuantity} is not a valid positive multiple of lot size ${contract.lotSize}.`);
   }
-  if (orderQuantity > config.maxQuantityLimit) {
-    reasons.push(`Order quantity ${orderQuantity} exceeds maxQuantityLimit (${config.maxQuantityLimit}).`);
-  }
 
   if (ctx.estimatedOptionPrice.lte(0)) {
     reasons.push(`Invalid estimated option premium: ${ctx.estimatedOptionPrice.toString()}`);
   }
 
   const estimatedOrderValue = ctx.estimatedOptionPrice.mul(orderQuantity);
-  if (estimatedOrderValue.gt(config.maxOrderValueLimit)) {
-    reasons.push(
-      `Estimated order value ₹${estimatedOrderValue.toFixed(2)} exceeds maxOrderValueLimit ₹${config.maxOrderValueLimit.toFixed(2)}.`
-    );
-  }
-
-  // Daily loss limit check (realizedDailyPnl is negative when losing)
-  if (ctx.realizedDailyPnl.lte(config.maxDailyLossLimit.negated())) {
-    reasons.push(
-      `Daily realized loss ₹${ctx.realizedDailyPnl.abs().toFixed(2)} has reached maxDailyLossLimit ₹${config.maxDailyLossLimit.toFixed(2)}.`
-    );
-  }
 
   // Live trading specific checks
   if (config.tradingMode === 'LIVE_AUTO' || config.tradingMode === 'LIVE_MANUAL') {

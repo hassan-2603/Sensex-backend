@@ -48,20 +48,33 @@ export class ZebuMarketWebSocket extends EventEmitter {
         this.auth = auth;
         this.manualClose = false;
         this.cleanupSocket();
-        logger.info({ wsUrl: this.wsUrl, uid: auth.uid }, 'Connecting to Zebu NorenWSTP WebSocket');
-        this.ws = new WebSocket(this.wsUrl);
+        const isOAuth = auth.authMode === 'OAUTH_BEARER';
+        const targetUrl = isOAuth ? 'wss://go.mynt.in/NorenWSAPI/' : this.wsUrl;
+        logger.info({ wsUrl: targetUrl, uid: auth.uid, authMode: auth.authMode ?? 'LEGACY_NOREN' }, 'Connecting to Zebu WebSocket');
+        this.ws = new WebSocket(targetUrl);
         this.ws.on('open', () => {
             this.isConnected = true;
             this.reconnectAttempts = 0;
             this.lastMessageAt = Date.now();
             this.lastHeartbeatAckAt = Date.now();
-            this.sendJson({
-                t: 'c',
-                uid: auth.uid,
-                actid: auth.actid,
-                source: env.ZEBU_SOURCE,
-                susertoken: auth.susertoken,
-            });
+            if (isOAuth) {
+                this.sendJson({
+                    t: 'a',
+                    uid: auth.uid,
+                    actid: auth.actid,
+                    source: env.ZEBU_SOURCE,
+                    accesstoken: auth.susertoken,
+                });
+            }
+            else {
+                this.sendJson({
+                    t: 'c',
+                    uid: auth.uid,
+                    actid: auth.actid,
+                    source: env.ZEBU_SOURCE,
+                    susertoken: auth.susertoken,
+                });
+            }
         });
         this.ws.on('message', (data) => {
             this.lastMessageAt = Date.now();
@@ -129,7 +142,7 @@ export class ZebuMarketWebSocket extends EventEmitter {
         const t = msg.t;
         if (!t)
             return;
-        if (t === 'ck') {
+        if (t === 'ck' || t === 'ak') {
             const status = String(msg.s ?? '').toLowerCase();
             if (status === 'ok') {
                 this.isAuthenticated = true;
@@ -167,6 +180,7 @@ export class ZebuMarketWebSocket extends EventEmitter {
         const tk = String(msg.tk ?? '');
         if (!e || !tk)
             return;
+        const frameFt = msg.ft !== undefined ? String(msg.ft) : undefined;
         const key = `${e}|${tk}`;
         const prev = this.touchlineCache.get(key) ?? { e, tk };
         const merged = {
@@ -178,7 +192,7 @@ export class ZebuMarketWebSocket extends EventEmitter {
             ...(msg.l !== undefined ? { l: String(msg.l) } : {}),
             ...(msg.c !== undefined ? { c: String(msg.c) } : {}),
             ...(msg.v !== undefined ? { v: String(msg.v) } : {}),
-            ...(msg.ft !== undefined ? { ft: String(msg.ft) } : {}),
+            ...(frameFt !== undefined ? { ft: frameFt } : {}),
         };
         this.touchlineCache.set(key, merged);
         if (!merged.lp || Number.isNaN(Number(merged.lp)) || Number(merged.lp) <= 0) {
@@ -186,8 +200,8 @@ export class ZebuMarketWebSocket extends EventEmitter {
         }
         const now = new Date();
         let exchEpochMs = now.getTime();
-        if (merged.ft && /^\d+$/.test(merged.ft)) {
-            const parsedSec = Number(merged.ft);
+        if (frameFt && /^\d+$/.test(frameFt)) {
+            const parsedSec = Number(frameFt);
             // Sanity check: epoch seconds between 2020 and 2100
             if (parsedSec > 1_577_836_800 && parsedSec < 4_102_444_800) {
                 exchEpochMs = parsedSec * 1000;

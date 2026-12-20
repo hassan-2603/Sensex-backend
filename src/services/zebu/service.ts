@@ -3,12 +3,39 @@ import {
   decryptSecret,
   encryptSecret,
   generateTotpCode,
+  isBase32TotpSecret,
   isValidSixDigitOtp,
   maskSensitive,
+  resolveTotp,
 } from '../../utils/crypto.js';
 import { Decimal } from '../../utils/decimal.js';
 import { logger } from '../../utils/logger.js';
-import { IBrokerClient, ZebuApiError, ZebuConnectionState } from './types.js';
+import { getNext0600IstUtc } from '../../utils/time.js';
+import { IBrokerClient, ZebuApiError, ZebuAuthFlowMode, ZebuConnectionState } from './types.js';
+
+export interface SaveBrokerCredentialsInput {
+  clientId: string;
+  vendorCode?: string;
+  imei?: string;
+  password?: string;
+  apiKey?: string;
+  totpSecret?: string;
+}
+
+export interface SaveBrokerCredentialsResult {
+  saved: boolean;
+  clientIdMasked: string;
+  hasStoredCredentials: boolean;
+  totpMode: string;
+  imei: string;
+}
+
+export interface ConnectZebuOAuthInput {
+  clientId: string;
+  oauthClientId: string; // e.g. Z56004_U
+  apiSecret: string;
+  authCode: string;
+}
 
 export interface ConnectZebuInput {
   clientId: string;
@@ -27,9 +54,15 @@ export interface VerifiedZebuSession {
   accountId: string;
   brokerName: string;
   sessionToken: string;
+  authMode: ZebuAuthFlowMode;
   enabledExchanges: string[];
   availableProductTypes: string[];
   availableMargin: Decimal | null;
+  cash?: Decimal | null;
+  payin?: Decimal | null;
+  brkcollamt?: Decimal | null;
+  marginused?: Decimal | null;
+  expiresAt?: Date | null;
   connectionStatus: ZebuConnectionState;
   authenticatedAt: Date;
   lastVerifiedAt: Date;
@@ -56,14 +89,132 @@ export class ZebuAccountService {
 
   constructor(private readonly client: IBrokerClient) {}
 
+  private extractLimitBreakdown(limits: {
+    stat: 'Ok' | 'Not_Ok';
+    cash?: string;
+    payin?: string;
+    brkcollamt?: string;
+    marginused?: string;
+  }) {
+    if (limits.stat !== 'Ok') return null;
+    const cash = new Decimal(limits.cash ?? '0');
+    const payin = new Decimal(limits.payin ?? '0');
+    const brkcollamt = new Decimal(limits.brkcollamt ?? '0');
+    const marginused = new Decimal(limits.marginused ?? '0');
+    const availableMargin = cash.plus(payin).plus(brkcollamt).minus(marginused);
+    return { availableMargin, cash, payin, brkcollamt, marginused };
+  }
+
+  /**
+   * Saves or partially updates AES-encrypted credentials for the main Zebu MYNT account.
+   * Never overwrites existing encrypted fields when omitted on a partial update, and
+   * only stores encryptedTotpSecret when a Base32 secret (not a 6-digit OTP) is provided.
+   */
+  async saveCredentials(input: SaveBrokerCredentialsInput): Promise<SaveBrokerCredentialsResult> {
+    const clientId = input.clientId.trim().toUpperCase();
+    if (!clientId) {
+      throw new Error('Client ID is required.');
+    }
+
+    const existing = await prisma.brokerCredentials.findUnique({ where: { clientId } });
+    const rawTotp = input.totpSecret?.trim();
+    if (rawTotp && !isBase32TotpSecret(rawTotp)) {
+      throw new Error('TOTP secret must be a valid Base32 key, not a 6-digit one-time OTP.');
+    }
+
+    const imei = input.imei?.trim() || existing?.imei || 'abc1234';
+
+    if (!existing) {
+      if (!input.password?.trim() || !input.apiKey?.trim() || !input.vendorCode?.trim()) {
+        throw new Error('Initial credential setup requires password, apiKey/apiSecret, and vendorCode.');
+      }
+      const created = await prisma.brokerCredentials.create({
+        data: {
+          brokerName: 'ZEBU_MYNT',
+          clientId,
+          encryptedPassword: encryptSecret(input.password),
+          encryptedApiKey: encryptSecret(input.apiKey.trim()),
+          encryptedVendorCode: encryptSecret(input.vendorCode.trim().toUpperCase()),
+          encryptedTotpSecret: rawTotp ? encryptSecret(rawTotp) : null,
+          totpMode: rawTotp ? 'SECRET' : 'MANUAL_OTP',
+          imei,
+          isActive: true,
+        },
+      });
+      logger.info({ clientId: maskSensitive(clientId) }, 'Saved new encrypted broker credentials');
+      return {
+        saved: true,
+        clientIdMasked: maskSensitive(clientId),
+        hasStoredCredentials: true,
+        totpMode: created.totpMode,
+        imei: created.imei,
+      };
+    }
+
+    const encryptedPassword = input.password?.trim() ? encryptSecret(input.password) : existing.encryptedPassword;
+    const encryptedApiKey = input.apiKey?.trim() ? encryptSecret(input.apiKey.trim()) : existing.encryptedApiKey;
+    const encryptedVendorCode = input.vendorCode?.trim()
+      ? encryptSecret(input.vendorCode.trim().toUpperCase())
+      : existing.encryptedVendorCode;
+    const encryptedTotpSecret = rawTotp ? encryptSecret(rawTotp) : existing.encryptedTotpSecret;
+    const totpMode = rawTotp ? 'SECRET' : existing.totpMode;
+
+    const updated = await prisma.brokerCredentials.update({
+      where: { id: existing.id },
+      data: {
+        encryptedPassword,
+        encryptedApiKey,
+        encryptedVendorCode,
+        encryptedTotpSecret,
+        totpMode,
+        imei,
+        isActive: true,
+      },
+    });
+
+    logger.info({ clientId: maskSensitive(clientId) }, 'Updated encrypted broker credentials (partial-safe)');
+    return {
+      saved: true,
+      clientIdMasked: maskSensitive(clientId),
+      hasStoredCredentials: true,
+      totpMode: updated.totpMode,
+      imei: updated.imei,
+    };
+  }
+
+  /**
+   * Authenticates using encrypted PostgreSQL credentials and live RFC 6238 TOTP.
+   */
+  async autoLoginFromSavedCredentials(triggerReason = 'SCHEDULED'): Promise<PublicZebuStatus> {
+    const cred = await prisma.brokerCredentials.findFirst({
+      where: { isActive: true, totpMode: 'SECRET', encryptedTotpSecret: { not: null } },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    if (!cred || !cred.encryptedTotpSecret) {
+      throw new Error('No active saved broker credentials with a Base32 TOTP secret found in PostgreSQL.');
+    }
+
+    logger.info({ clientId: maskSensitive(cred.clientId), triggerReason }, 'Executing Zebu QuickAuth from encrypted credentials');
+    return this.connect({
+      clientId: cred.clientId,
+      password: decryptSecret(cred.encryptedPassword),
+      apiKey: decryptSecret(cred.encryptedApiKey),
+      vendorCode: decryptSecret(cred.encryptedVendorCode),
+      totpMode: 'SECRET',
+      totpSecret: decryptSecret(cred.encryptedTotpSecret),
+      imei: cred.imei || 'abc1234',
+    });
+  }
+
   /**
    * Encrypts credentials, performs QuickAuth with standards-compliant TOTP,
    * verifies UserDetails and Limits, and persists the encrypted session token.
    */
   async connect(input: ConnectZebuInput): Promise<PublicZebuStatus> {
-    const clientId = input.clientId.trim();
-    const vendorCode = input.vendorCode.trim();
-    const imei = (input.imei ?? 'sensex-platform-server-01').trim();
+    const clientId = input.clientId.trim().toUpperCase();
+    const vendorCode = input.vendorCode.trim().toUpperCase();
+    const imei = (input.imei ?? 'abc1234').trim() || 'abc1234';
 
     // Determine 6-digit TOTP factor2 without ever substituting PAN/DOB
     let factor2: string;
@@ -71,7 +222,7 @@ export class ZebuAccountService {
       if (!input.totpSecret?.trim()) {
         throw new Error('TOTP secret is required when TOTP mode is SECRET.');
       }
-      factor2 = generateTotpCode(input.totpSecret.trim());
+      factor2 = resolveTotp(input.totpSecret.trim());
     } else {
       if (!input.totpCode || !isValidSixDigitOtp(input.totpCode)) {
         throw new Error('A valid 6-digit TOTP code is required.');
@@ -109,42 +260,42 @@ export class ZebuAccountService {
       new Set(prarr.map((p) => p.prd).filter((p): p is string => Boolean(p)))
     );
 
-    // Fetch available margin if supported
-    let availableMargin: Decimal | null = null;
+    // Fetch available margin and full limit breakdown if supported
+    let marginData: ReturnType<ZebuAccountService['extractLimitBreakdown']> = null;
     try {
       const limits = await this.client.getLimits(clientId, accountId, sessionToken);
-      if (limits.stat === 'Ok') {
-        const cash = new Decimal(limits.cash ?? '0');
-        const payin = new Decimal(limits.payin ?? '0');
-        const collateral = new Decimal(limits.brkcollamt ?? '0');
-        const used = new Decimal(limits.marginused ?? '0');
-        availableMargin = cash.plus(payin).plus(collateral).minus(used);
-      }
+      marginData = this.extractLimitBreakdown(limits);
     } catch (err) {
       logger.warn({ err }, 'Could not fetch Zebu limits during connect; continuing with null margin');
     }
 
-    // Store encrypted credentials at rest
+    // Store encrypted credentials at rest (preserving existing encryptedTotpSecret when in MANUAL_OTP update)
+    const existingCred = await prisma.brokerCredentials.findUnique({ where: { clientId } });
+    const nextEncryptedTotp =
+      input.totpMode === 'SECRET' && input.totpSecret
+        ? encryptSecret(input.totpSecret.trim())
+        : existingCred?.encryptedTotpSecret ?? null;
+
     const credential = await prisma.brokerCredentials.upsert({
       where: { clientId },
       create: {
         brokerName,
         clientId,
         encryptedPassword: encryptSecret(input.password),
-        encryptedApiKey: encryptSecret(input.apiKey),
+        encryptedApiKey: encryptSecret(input.apiKey.trim()),
         encryptedVendorCode: encryptSecret(vendorCode),
-        encryptedTotpSecret: input.totpMode === 'SECRET' && input.totpSecret ? encryptSecret(input.totpSecret.trim()) : null,
-        totpMode: input.totpMode,
+        encryptedTotpSecret: nextEncryptedTotp,
+        totpMode: nextEncryptedTotp ? 'SECRET' : input.totpMode,
         imei,
         isActive: true,
       },
       update: {
         brokerName,
         encryptedPassword: encryptSecret(input.password),
-        encryptedApiKey: encryptSecret(input.apiKey),
+        encryptedApiKey: encryptSecret(input.apiKey.trim()),
         encryptedVendorCode: encryptSecret(vendorCode),
-        encryptedTotpSecret: input.totpMode === 'SECRET' && input.totpSecret ? encryptSecret(input.totpSecret.trim()) : null,
-        totpMode: input.totpMode,
+        encryptedTotpSecret: nextEncryptedTotp,
+        totpMode: input.totpMode === 'SECRET' || nextEncryptedTotp ? (input.totpMode === 'SECRET' ? 'SECRET' : existingCred?.totpMode ?? input.totpMode) : input.totpMode,
         imei,
         isActive: true,
       },
@@ -157,6 +308,9 @@ export class ZebuAccountService {
     });
 
     const now = new Date();
+    const expiresAt = getNext0600IstUtc(now);
+    const sessionBundle = JSON.stringify({ uid: clientId, actid: accountId, susertoken: sessionToken });
+
     const dbSession = await prisma.brokerSessions.create({
       data: {
         credentialId: credential.id,
@@ -164,6 +318,136 @@ export class ZebuAccountService {
         accountId,
         brokerName,
         encryptedSessionToken: encryptSecret(sessionToken),
+        encryptedSessionBundle: encryptSecret(sessionBundle),
+        enabledExchanges,
+        availableProductTypes,
+        availableMargin: marginData ? marginData.availableMargin.toFixed(4) : null,
+        cash: marginData ? marginData.cash.toFixed(4) : null,
+        payin: marginData ? marginData.payin.toFixed(4) : null,
+        brkcollamt: marginData ? marginData.brkcollamt.toFixed(4) : null,
+        marginused: marginData ? marginData.marginused.toFixed(4) : null,
+        connectionStatus: 'CONNECTED',
+        authenticatedAt: now,
+        lastVerifiedAt: now,
+        expiresAt,
+        isActive: true,
+      },
+    });
+
+    this.activeSessionCache = {
+      sessionId: dbSession.id,
+      clientId,
+      accountId,
+      brokerName,
+      sessionToken,
+      authMode: 'LEGACY_NOREN',
+      enabledExchanges,
+      availableProductTypes,
+      availableMargin: marginData?.availableMargin ?? null,
+      cash: marginData?.cash ?? null,
+      payin: marginData?.payin ?? null,
+      brkcollamt: marginData?.brkcollamt ?? null,
+      marginused: marginData?.marginused ?? null,
+      expiresAt,
+      connectionStatus: 'CONNECTED',
+      authenticatedAt: now,
+      lastVerifiedAt: now,
+    };
+
+    logger.info({ clientId: maskSensitive(clientId), accountId: maskSensitive(accountId), expiresAt: expiresAt.toISOString(), enabledExchanges }, 'Zebu session connected and verified');
+    return this.getPublicStatus();
+  }
+
+  /**
+   * Authenticates using Zebu MYNT OAuth 2.0 (GenAcsTok + Bearer token on NorenWClientAPI).
+   * Completely separated from legacy QuickAuth flow.
+   */
+  async connectOAuth(input: ConnectZebuOAuthInput): Promise<PublicZebuStatus> {
+    if (!this.client.generateAccessToken) {
+      throw new Error('Broker adapter does not support OAuth 2.0 GenAcsTok.');
+    }
+
+    const clientId = input.clientId.trim().toUpperCase();
+    const oauthClientId = input.oauthClientId.trim();
+    const apiSecret = input.apiSecret.trim();
+    const authCode = input.authCode.trim();
+
+    const tokenRes = await this.client.generateAccessToken({
+      uid: clientId,
+      oauthClientId,
+      apiSecret,
+      code: authCode,
+    });
+
+    const accessToken = tokenRes.access_token ?? tokenRes.susertoken ?? tokenRes.actoken;
+    if (tokenRes.stat === 'Not_Ok' || !accessToken) {
+      throw new ZebuApiError(tokenRes.emsg ?? 'Zebu OAuth GenAcsTok failed', 'BROKER_REJECTED', tokenRes);
+    }
+
+    this.client.setAuthMode?.('OAUTH_BEARER');
+
+    const userDetails = await this.client.getUserDetails(clientId, accessToken);
+    if (userDetails.stat !== 'Ok') {
+      throw new ZebuApiError(userDetails.emsg ?? 'Failed to verify Zebu user details via OAuth', 'BROKER_REJECTED', userDetails);
+    }
+
+    const accountId = userDetails.actid ?? tokenRes.actid ?? clientId;
+    const brokerName = userDetails.brkname ?? tokenRes.brkname ?? 'ZEBU_MYNT';
+    const enabledExchanges = userDetails.exarr ?? tokenRes.exarr ?? [];
+    const prarr = userDetails.prarr ?? tokenRes.prarr ?? [];
+    const availableProductTypes = Array.from(
+      new Set(prarr.map((p) => p.prd).filter((p): p is string => Boolean(p)))
+    );
+
+    let availableMargin: Decimal | null = null;
+    try {
+      const limits = await this.client.getLimits(clientId, accountId, accessToken);
+      if (limits.stat === 'Ok') {
+        const cash = new Decimal(limits.cash ?? '0');
+        const payin = new Decimal(limits.payin ?? '0');
+        const collateral = new Decimal(limits.brkcollamt ?? '0');
+        const used = new Decimal(limits.marginused ?? '0');
+        availableMargin = cash.plus(payin).plus(collateral).minus(used);
+      }
+    } catch (err) {
+      logger.warn({ err }, 'Could not fetch Zebu limits during OAuth connect; continuing with null margin');
+    }
+
+    const credential = await prisma.brokerCredentials.upsert({
+      where: { clientId },
+      create: {
+        brokerName,
+        clientId,
+        encryptedPassword: encryptSecret('OAUTH_MANAGED'),
+        encryptedApiKey: encryptSecret(apiSecret),
+        encryptedVendorCode: encryptSecret(oauthClientId),
+        encryptedTotpSecret: null,
+        totpMode: 'OAUTH',
+        imei: 'sensex-platform-server-01',
+        isActive: true,
+      },
+      update: {
+        brokerName,
+        encryptedApiKey: encryptSecret(apiSecret),
+        encryptedVendorCode: encryptSecret(oauthClientId),
+        totpMode: 'OAUTH',
+        isActive: true,
+      },
+    });
+
+    await prisma.brokerSessions.updateMany({
+      where: { clientId, isActive: true },
+      data: { isActive: false, connectionStatus: 'DISCONNECTED' },
+    });
+
+    const now = new Date();
+    const dbSession = await prisma.brokerSessions.create({
+      data: {
+        credentialId: credential.id,
+        clientId,
+        accountId,
+        brokerName,
+        encryptedSessionToken: encryptSecret(accessToken),
         enabledExchanges,
         availableProductTypes,
         availableMargin: availableMargin ? availableMargin.toFixed(4) : null,
@@ -179,7 +463,8 @@ export class ZebuAccountService {
       clientId,
       accountId,
       brokerName,
-      sessionToken,
+      sessionToken: accessToken,
+      authMode: 'OAUTH_BEARER',
       enabledExchanges,
       availableProductTypes,
       availableMargin,
@@ -188,13 +473,13 @@ export class ZebuAccountService {
       lastVerifiedAt: now,
     };
 
-    logger.info({ clientId: maskSensitive(clientId), accountId: maskSensitive(accountId), enabledExchanges }, 'Zebu session connected and verified');
+    logger.info({ clientId: maskSensitive(clientId), authMode: 'OAUTH_BEARER', enabledExchanges }, 'Zebu OAuth session connected and verified');
     return this.getPublicStatus();
   }
 
   /**
-   * Attempts to restore an active persisted session on startup or re-authenticate
-   * automatically if a stored TOTP secret is available.
+   * Attempts to restore an active unexpired persisted session (now < expiresAt)
+   * on startup or re-authenticate automatically if a stored TOTP secret is available.
    */
   async restoreOrReauthenticate(): Promise<VerifiedZebuSession | null> {
     const existing = await prisma.brokerSessions.findFirst({
@@ -204,56 +489,100 @@ export class ZebuAccountService {
     });
 
     if (existing) {
-      try {
-        const token = decryptSecret(existing.encryptedSessionToken);
-        const details = await this.client.getUserDetails(existing.clientId, token);
-        if (details.stat === 'Ok') {
-          await prisma.brokerSessions.update({
-            where: { id: existing.id },
-            data: { lastVerifiedAt: new Date(), connectionStatus: 'CONNECTED' },
-          });
-          this.activeSessionCache = {
-            sessionId: existing.id,
-            clientId: existing.clientId,
-            accountId: existing.accountId,
-            brokerName: existing.brokerName,
-            sessionToken: token,
-            enabledExchanges: existing.enabledExchanges,
-            availableProductTypes: existing.availableProductTypes,
-            availableMargin: existing.availableMargin ? new Decimal(existing.availableMargin.toString()) : null,
-            connectionStatus: 'CONNECTED',
-            authenticatedAt: existing.authenticatedAt,
-            lastVerifiedAt: new Date(),
-          };
-          return this.activeSessionCache;
-        }
-      } catch (err) {
-        logger.warn({ err }, 'Persisted Zebu session failed verification; attempting reauthentication if TOTP secret stored');
+      if (existing.expiresAt && existing.expiresAt.getTime() <= Date.now()) {
+        logger.info({ expiresAt: existing.expiresAt.toISOString() }, 'Persisted Zebu session passed 06:00 IST expiry; marking authentication required');
         await this.markAuthenticationRequired(existing.id);
+      } else {
+        let token: string | null = null;
+        let restoredMode: ZebuAuthFlowMode = 'LEGACY_NOREN';
+        try {
+          if (existing.encryptedSessionBundle) {
+            try {
+              const bundle = JSON.parse(decryptSecret(existing.encryptedSessionBundle)) as { susertoken?: string };
+              if (bundle.susertoken) token = bundle.susertoken;
+            } catch {
+              token = null;
+            }
+          }
+          if (!token) {
+            token = decryptSecret(existing.encryptedSessionToken);
+          }
+
+          restoredMode = existing.credential?.totpMode === 'OAUTH' ? 'OAUTH_BEARER' : 'LEGACY_NOREN';
+          this.client.setAuthMode?.(restoredMode);
+          const details = await this.client.getUserDetails(existing.clientId, token);
+          if (details.stat === 'Ok') {
+            await prisma.brokerSessions.update({
+              where: { id: existing.id },
+              data: { lastVerifiedAt: new Date(), connectionStatus: 'CONNECTED' },
+            });
+            this.activeSessionCache = {
+              sessionId: existing.id,
+              clientId: existing.clientId,
+              accountId: existing.accountId,
+              brokerName: existing.brokerName,
+              sessionToken: token,
+              authMode: restoredMode,
+              enabledExchanges: existing.enabledExchanges,
+              availableProductTypes: existing.availableProductTypes,
+              availableMargin: existing.availableMargin ? new Decimal(existing.availableMargin.toString()) : null,
+              cash: existing.cash ? new Decimal(existing.cash.toString()) : null,
+              payin: existing.payin ? new Decimal(existing.payin.toString()) : null,
+              brkcollamt: existing.brkcollamt ? new Decimal(existing.brkcollamt.toString()) : null,
+              marginused: existing.marginused ? new Decimal(existing.marginused.toString()) : null,
+              expiresAt: existing.expiresAt,
+              connectionStatus: 'CONNECTED',
+              authenticatedAt: existing.authenticatedAt,
+              lastVerifiedAt: new Date(),
+            };
+            await this.refreshMargin();
+            return this.activeSessionCache;
+          }
+          await this.markAuthenticationRequired(existing.id);
+        } catch (err) {
+          if ((err instanceof ZebuApiError && err.code === 'AUTH_EXPIRED') || !token) {
+            logger.warn({ err }, 'Persisted Zebu session expired; marking authentication required');
+            await this.markAuthenticationRequired(existing.id);
+          } else {
+            // Transient Zebu API timeout / 502 / network hiccup on startup -> preserve valid unexpired persisted session!
+            logger.warn({ err }, 'Transient error verifying Zebu session on startup; restoring cached session cleanly');
+            this.activeSessionCache = {
+              sessionId: existing.id,
+              clientId: existing.clientId,
+              accountId: existing.accountId,
+              brokerName: existing.brokerName,
+              sessionToken: token,
+              authMode: restoredMode,
+              enabledExchanges: existing.enabledExchanges,
+              availableProductTypes: existing.availableProductTypes,
+              availableMargin: existing.availableMargin ? new Decimal(existing.availableMargin.toString()) : null,
+              cash: existing.cash ? new Decimal(existing.cash.toString()) : null,
+              payin: existing.payin ? new Decimal(existing.payin.toString()) : null,
+              brkcollamt: existing.brkcollamt ? new Decimal(existing.brkcollamt.toString()) : null,
+              marginused: existing.marginused ? new Decimal(existing.marginused.toString()) : null,
+              expiresAt: existing.expiresAt,
+              connectionStatus: 'CONNECTED',
+              authenticatedAt: existing.authenticatedAt,
+              lastVerifiedAt: existing.lastVerifiedAt,
+            };
+            return this.activeSessionCache;
+          }
+        }
       }
     }
 
     // Try automatic reauthentication only if stored credentials have a TOTP secret
-    const cred = await prisma.brokerCredentials.findFirst({
-      where: { isActive: true, totpMode: 'SECRET', encryptedTotpSecret: { not: null } },
-      orderBy: { updatedAt: 'desc' },
-    });
-
-    if (cred && cred.encryptedTotpSecret) {
-      try {
-        await this.connect({
-          clientId: cred.clientId,
-          password: decryptSecret(cred.encryptedPassword),
-          apiKey: decryptSecret(cred.encryptedApiKey),
-          vendorCode: decryptSecret(cred.encryptedVendorCode),
-          totpMode: 'SECRET',
-          totpSecret: decryptSecret(cred.encryptedTotpSecret),
-          imei: cred.imei,
-        });
+    try {
+      const cred = await prisma.brokerCredentials.findFirst({
+        where: { isActive: true, totpMode: 'SECRET', encryptedTotpSecret: { not: null } },
+        orderBy: { updatedAt: 'desc' },
+      });
+      if (cred?.encryptedTotpSecret) {
+        await this.autoLoginFromSavedCredentials('STARTUP_RECOVERY');
         return this.activeSessionCache;
-      } catch (err) {
-        logger.error({ err }, 'Automatic Zebu reauthentication failed');
       }
+    } catch (err) {
+      logger.error({ err }, 'Automatic Zebu reauthentication failed on startup');
     }
 
     return null;
@@ -283,6 +612,9 @@ export class ZebuAccountService {
     if (!this.activeSessionCache || this.activeSessionCache.connectionStatus !== 'CONNECTED') {
       return null;
     }
+    if (this.activeSessionCache.expiresAt && this.activeSessionCache.expiresAt.getTime() <= Date.now()) {
+      return null;
+    }
     return this.activeSessionCache;
   }
 
@@ -291,21 +623,26 @@ export class ZebuAccountService {
     if (!session) return null;
     try {
       const limits = await this.client.getLimits(session.clientId, session.accountId, session.sessionToken);
-      if (limits.stat === 'Ok') {
-        const available = new Decimal(limits.cash ?? '0')
-          .plus(limits.payin ?? '0')
-          .plus(limits.brkcollamt ?? '0')
-          .minus(limits.marginused ?? '0');
-        session.availableMargin = available;
+      const marginData = this.extractLimitBreakdown(limits);
+      if (marginData) {
+        session.availableMargin = marginData.availableMargin;
+        session.cash = marginData.cash;
+        session.payin = marginData.payin;
+        session.brkcollamt = marginData.brkcollamt;
+        session.marginused = marginData.marginused;
         session.lastVerifiedAt = new Date();
         await prisma.brokerSessions.update({
           where: { id: session.sessionId },
           data: {
-            availableMargin: available.toFixed(4),
+            availableMargin: marginData.availableMargin.toFixed(4),
+            cash: marginData.cash.toFixed(4),
+            payin: marginData.payin.toFixed(4),
+            brkcollamt: marginData.brkcollamt.toFixed(4),
+            marginused: marginData.marginused.toFixed(4),
             lastVerifiedAt: session.lastVerifiedAt,
           },
         });
-        return available;
+        return marginData.availableMargin;
       }
     } catch (err) {
       if (err instanceof ZebuApiError && err.code === 'AUTH_EXPIRED') {

@@ -7,12 +7,27 @@ import { logger } from '../utils/logger.js';
 export class BroadcastHub {
     wss = null;
     attach(server) {
-        this.wss = new WebSocketServer({ server, path: '/ws/live' });
+        this.wss = new WebSocketServer({ noServer: true });
         this.wss.on('connection', (socket) => {
-            logger.debug('Frontend dashboard connected to /ws/live');
+            logger.debug('Frontend dashboard connected to WebSocket hub');
             socket.on('error', () => {
                 // ignore client socket errors
             });
+        });
+        server.on('upgrade', (request, socket, head) => {
+            try {
+                const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
+                if (pathname === '/ws' || pathname === '/ws/live') {
+                    this.wss?.handleUpgrade(request, socket, head, (ws) => {
+                        this.wss?.emit('connection', ws, request);
+                    });
+                    return;
+                }
+            }
+            catch {
+                // ignore malformed upgrade URLs
+            }
+            socket.destroy();
         });
     }
     broadcast(event) {

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { InstrumentMasterService } from '../src/services/market/instrumentMaster.js';
 import { ZebuRestClient } from '../src/services/zebu/client.js';
-import { ZebuApiError } from '../src/services/zebu/types.js';
+import { IBrokerClient, ZebuApiError } from '../src/services/zebu/types.js';
 import { ZebuMarketWebSocket } from '../src/services/zebu/websocket.js';
 import { decryptSecret, encryptSecret, generateTotpCode, sha256Hex } from '../src/utils/crypto.js';
 
@@ -86,5 +87,39 @@ describe('Broker, Security & WebSocket Resilience Tests', () => {
     expect(received.length).toBe(2);
     expect(received[0].ltp).toBe('84000.00');
     expect(received[1].ltp).toBe('84010.00');
+  });
+
+  it('verifies BSE|1 SENSEX index directly via GetQuotes when SearchScrip returns Exchange Not enabled', async () => {
+    const mockClient = {
+      searchScrip: vi.fn(async () => ({ stat: 'Not_Ok' as const, emsg: 'No Data : Exchange Not enabled' })),
+      getQuotes: vi.fn(async (_uid: string, exch: string, token: string) => ({
+        stat: 'Ok' as const,
+        exch,
+        token,
+        tsym: 'SENSEX',
+        lp: '83742.86',
+      })),
+    } as unknown as IBrokerClient;
+
+    const master = new InstrumentMasterService(mockClient);
+    const idx = await master.discoverSensexIndex('DEMO_CLIENT_01', 'TOK');
+    expect(idx.exchange).toBe('BSE');
+    expect(idx.token).toBe('1');
+    expect(idx.tradingSymbol).toBe('SENSEX');
+  });
+
+  it('does not reuse stale ft timestamp when delta tick frame omits ft', () => {
+    const ws = new ZebuMarketWebSocket('wss://go.mynt.in/NorenWSAPI/');
+    const received: number[] = [];
+    ws.on('tick', (t) => received.push(t.exchangeTimestamp.getTime()));
+
+    // Initial snapshot frame with explicit old ft
+    ws.processTouchlineFrame({ e: 'BSE', tk: '1', lp: '83700.00', ft: '1765340000' });
+    // Delta frame omitting ft should advance using live wall clock, not repeat stale 1765340000
+    ws.processTouchlineFrame({ e: 'BSE', tk: '1', lp: '83705.00' });
+
+    expect(received.length).toBe(2);
+    expect(received[0]).toBe(1765340000 * 1000);
+    expect(received[1]).toBeGreaterThan(received[0]);
   });
 });

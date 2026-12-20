@@ -10,9 +10,10 @@ import { createCapitalRouter } from './routes/capital.routes.js';
 import { createExecutionRouter } from './routes/execution.routes.js';
 import { createHealthRouter } from './routes/health.routes.js';
 import { createMarketRouter } from './routes/market.routes.js';
+import { createMultiStrikeRouter } from './routes/multiStrike.routes.js';
 import { createPerformanceRouter } from './routes/performance.routes.js';
 import { createStrategyRouter } from './routes/strategy.routes.js';
-import { createZebuRouter } from './routes/zebu.routes.js';
+import { createBrokerRouter, createZebuRouter } from './routes/zebu.routes.js';
 import { auditLogger } from './services/audit/auditLogger.js';
 import { TradeCalendarService } from './services/calendar/tradeCalendarService.js';
 import { CapitalService } from './services/capital/capitalService.js';
@@ -20,7 +21,9 @@ import { OrderExecutionEngine } from './services/execution/orderEngine.js';
 import { ReconciliationService } from './services/execution/reconciliation.js';
 import { InstrumentMasterService } from './services/market/instrumentMaster.js';
 import { MarketDataService } from './services/market/marketDataService.js';
+import { MultiStrikeService } from './services/multistrike/multiStrikeService.js';
 import { SensexStrategyEngine } from './services/strategy/sensexEngine.js';
+import { systemClock } from './utils/time.js';
 import { ZebuRestClient } from './services/zebu/client.js';
 import { ZebuAccountService } from './services/zebu/service.js';
 import { ZebuMarketWebSocket } from './services/zebu/websocket.js';
@@ -47,7 +50,8 @@ async function bootstrap() {
     const reconciliation = new ReconciliationService(brokerClient, zebuAccount);
     const capitalService = new CapitalService(zebuAccount);
     const calendarService = new TradeCalendarService();
-    const strategyEngine = new SensexStrategyEngine(zebuAccount, marketData, orderEngine, reconciliation, capitalService, calendarService);
+    const multiStrikeService = new MultiStrikeService(zebuAccount, marketData);
+    const strategyEngine = new SensexStrategyEngine(zebuAccount, marketData, orderEngine, reconciliation, capitalService, calendarService, systemClock, multiStrikeService);
     // Wire live broadcasts to frontend dashboards
     marketData.on('sensex_tick', (snap) => hub.broadcast({ type: 'SENSEX_TICK', data: snap }));
     marketData.on('candle_update', (bar) => hub.broadcast({
@@ -76,15 +80,28 @@ async function bootstrap() {
     }));
     marketData.on('status_change', (status) => hub.broadcast({ type: 'MARKET_STATUS', data: status }));
     strategyEngine.on('state_update', (state) => hub.broadcast({ type: 'STRATEGY_STATE', data: state }));
+    strategyEngine.on('zebu_status', (status) => hub.broadcast({ type: 'ZEBU_STATUS', data: status }));
     auditLogger.onLog((entry) => hub.broadcast({ type: 'EXECUTION_LOG', data: entry }));
     const authLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 15 });
     const apiLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 120 });
+    // Public OAuth redirect callback from go.mynt.in (redirects back to frontend with captured ?zebu_code=...)
+    app.get('/api/zebu/oauth/callback', (req, res) => {
+        const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+        const baseFrontend = env.FRONTEND_ORIGIN.replace(/\/+$/, '');
+        if (code) {
+            res.redirect(`${baseFrontend}/?zebu_code=${encodeURIComponent(code)}`);
+            return;
+        }
+        res.status(400).send('Missing ?code= parameter from Zebu MYNT OAuth redirect.');
+    });
     // Mount API routes (health is public; sensitive routes protected by auth + rate limits)
     app.use('/api/health', createHealthRouter(zebuAccount, marketData));
-    app.use('/api/zebu', authLimiter, requireApiAuth, createZebuRouter(zebuAccount, marketData, hub));
+    app.use('/api/broker', authLimiter, requireApiAuth, createBrokerRouter(zebuAccount, marketData, hub, () => strategyEngine.clearPendingAutoLogin()));
+    app.use('/api/zebu', authLimiter, requireApiAuth, createZebuRouter(zebuAccount, marketData, hub, () => strategyEngine.clearPendingAutoLogin()));
     app.use('/api/market', apiLimiter, createMarketRouter(marketData));
     app.use('/api/strategy', apiLimiter, requireApiAuth, createStrategyRouter(strategyEngine, zebuAccount, marketData, capitalService));
     app.use('/api/capital', apiLimiter, requireApiAuth, createCapitalRouter(capitalService, marketData));
+    app.use('/api/multi-strike', apiLimiter, requireApiAuth, createMultiStrikeRouter(multiStrikeService));
     app.use('/api/calendar', apiLimiter, createCalendarRouter(calendarService));
     app.use('/api', apiLimiter, requireApiAuth, createExecutionRouter(strategyEngine, reconciliation));
     app.use('/api/performance', apiLimiter, createPerformanceRouter());

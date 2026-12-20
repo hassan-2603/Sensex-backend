@@ -9,8 +9,11 @@ export function createCalendarRouter(calendarService) {
                 res.status(400).json({ error: 'Query parameter month must be formatted as YYYY-MM.' });
                 return;
             }
-            const entries = await calendarService.getMonthEntries(rawMonth);
-            res.json({ month: rawMonth, entries });
+            const [entries, overallSummary] = await Promise.all([
+                calendarService.getMonthEntries(rawMonth),
+                calendarService.getAllDatesSummary(),
+            ]);
+            res.json({ month: rawMonth, entries, overallSummary });
         }
         catch (err) {
             res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to fetch calendar month' });

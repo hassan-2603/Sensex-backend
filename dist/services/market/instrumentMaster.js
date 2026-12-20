@@ -123,39 +123,68 @@ export class InstrumentMasterService {
         return this.lastRefreshedAt;
     }
     /**
-     * Dynamically resolves the BSE SENSEX index token from Zebu SearchScrip.
-     * Never hardcodes the SENSEX token.
+     * Dynamically resolves the BSE SENSEX index token from Zebu SearchScrip,
+     * falling back cleanly to verified index quote lookup for `BSE|1` when BSE cash order search is restricted.
+     * Never uses futures or option prices for the index instrument.
      */
     async discoverSensexIndex(uid, jKey) {
-        const res = await this.client.searchScrip(uid, 'BSE', 'SENSEX', jKey);
-        if (res.stat !== 'Ok' || !res.values?.length) {
-            throw new Error(`Unable to discover BSE SENSEX index token from Zebu SearchScrip: ${res.emsg ?? 'no results'}`);
+        try {
+            const res = await this.client.searchScrip(uid, 'BSE', 'SENSEX', jKey);
+            if (res.stat === 'Ok' && res.values?.length) {
+                const indexMatch = res.values.find((v) => v.exch === 'BSE' &&
+                    (v.instname?.toUpperCase() === 'INDEX' || v.tsym.toUpperCase() === 'SENSEX' || v.cname?.toUpperCase() === 'SENSEX')) ?? res.values.find((v) => v.exch === 'BSE' && v.tsym.toUpperCase().includes('SENSEX'));
+                if (indexMatch?.token) {
+                    this.sensexIndex = {
+                        exchange: indexMatch.exch,
+                        token: indexMatch.token,
+                        tradingSymbol: indexMatch.tsym,
+                        name: indexMatch.cname ?? 'BSE SENSEX',
+                    };
+                    return this.sensexIndex;
+                }
+            }
         }
-        const indexMatch = res.values.find((v) => v.exch === 'BSE' &&
-            (v.instname?.toUpperCase() === 'INDEX' || v.tsym.toUpperCase() === 'SENSEX' || v.cname?.toUpperCase() === 'SENSEX')) ?? res.values.find((v) => v.exch === 'BSE' && v.tsym.toUpperCase().includes('SENSEX'));
-        if (!indexMatch || !indexMatch.token) {
-            throw new Error('BSE SENSEX index contract could not be verified from Zebu SearchScrip response.');
+        catch {
+            // SearchScrip for BSE can return "Exchange Not enabled" on F&O-only accounts even though BSE|1 market data works
         }
-        this.sensexIndex = {
-            exchange: indexMatch.exch,
-            token: indexMatch.token,
-            tradingSymbol: indexMatch.tsym,
-            name: indexMatch.cname ?? 'SENSEX',
-        };
-        return this.sensexIndex;
+        // Direct verification of official Zebu BSE SENSEX index token ("BSE|1") via GetQuotes
+        const quote = await this.client.getQuotes(uid, 'BSE', '1', jKey);
+        if (quote.stat === 'Ok' && quote.token) {
+            this.sensexIndex = {
+                exchange: quote.exch ?? 'BSE',
+                token: quote.token,
+                tradingSymbol: quote.tsym ?? 'SENSEX',
+                name: 'BSE SENSEX',
+            };
+            return this.sensexIndex;
+        }
+        throw new Error(`Unable to verify BSE|1 SENSEX index quote from Zebu: ${quote.emsg ?? 'no response'}`);
     }
     /**
      * Discovers BFO SENSEX weekly option contracts around the given spot price using
      * Zebu SearchScrip + GetOptionChain + GetSecurityInfo, verifying lot size and tick size.
      */
     async refreshSensexOptionChain(uid, jKey, spotPrice, todayIst = getIstDateString()) {
-        const search = await this.client.searchScrip(uid, 'BFO', 'SENSEX', jKey);
-        if (search.stat !== 'Ok' || !search.values?.length) {
-            throw new Error(`Failed to fetch BFO SENSEX option contracts: ${search.emsg ?? 'no results'}`);
+        const atmStrike = Math.round(spotPrice / 100) * 100;
+        const isExactSensex = (tsym) => {
+            const upper = tsym.toUpperCase();
+            return upper.startsWith('SENSEX') && !upper.startsWith('SENSEX50');
+        };
+        // Search with ATM strike first so Zebu SearchScrip returns SENSEX 30 contracts instead of SENSEX50
+        let optionItems = [];
+        const queries = [`SENSEX ${atmStrike}`, `SENSEX ${atmStrike + 100}`, `SENSEX ${atmStrike - 100}`, 'SENSEX'];
+        for (const q of queries) {
+            const search = await this.client.searchScrip(uid, 'BFO', q, jKey);
+            if (search.stat === 'Ok' && search.values?.length) {
+                const matched = search.values.filter((v) => v.exch === 'BFO' && (v.optt === 'CE' || v.optt === 'PE') && isExactSensex(v.tsym));
+                if (matched.length > 0) {
+                    optionItems = matched;
+                    break;
+                }
+            }
         }
-        const optionItems = search.values.filter((v) => v.exch === 'BFO' && (v.optt === 'CE' || v.optt === 'PE') && v.tsym.toUpperCase().startsWith('SENSEX'));
         if (optionItems.length === 0) {
-            throw new Error('No BFO SENSEX CE/PE option contracts returned by Zebu SearchScrip.');
+            throw new Error(`No BFO SENSEX CE/PE option contracts returned by Zebu SearchScrip around strike ${atmStrike}.`);
         }
         // Pick a seed trading symbol for nearest valid expiry to query full option chain around spot
         const parsedSeed = optionItems
@@ -165,7 +194,7 @@ export class InstrumentMasterService {
         let chainItems = optionItems;
         if (parsedSeed.length > 0) {
             const nearestSeed = parsedSeed[0].item;
-            const chainRes = await this.client.getOptionChain(uid, 'BFO', nearestSeed.tsym, String(Math.round(spotPrice / 100) * 100), 10, jKey);
+            const chainRes = await this.client.getOptionChain(uid, 'BFO', nearestSeed.tsym, String(Math.round(spotPrice / 100) * 100), 15, jKey);
             if (chainRes.stat === 'Ok' && chainRes.values?.length) {
                 chainItems = chainRes.values;
             }
@@ -180,6 +209,7 @@ export class InstrumentMasterService {
             let expiryDate = parseBrokerExpiryDate(item.exd);
             let lotSize = item.ls ? Number(item.ls) : 0;
             let tickSize = item.ti ? new Decimal(item.ti) : new Decimal(0);
+            let freezeQty;
             // Verify missing metadata via GetSecurityInfo
             if (!expiryDate || !lotSize || tickSize.lte(0)) {
                 const info = await this.client.getSecurityInfo(uid, item.exch, item.token, jKey);
@@ -189,6 +219,8 @@ export class InstrumentMasterService {
                         lotSize = Number(info.ls);
                     if (tickSize.lte(0) && info.ti)
                         tickSize = new Decimal(info.ti);
+                    if (info.frzqty && Number(info.frzqty) > 0)
+                        freezeQty = Number(info.frzqty);
                 }
             }
             if (!expiryDate || expiryDate < todayIst || !lotSize || tickSize.lte(0)) {
@@ -205,6 +237,7 @@ export class InstrumentMasterService {
                 isWeekly: true,
                 lotSize,
                 tickSize,
+                freezeQty,
                 isEnabled: true,
                 verifiedAt: new Date(),
             };

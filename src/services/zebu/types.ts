@@ -1,4 +1,27 @@
 export type ZebuConnectionState = 'CONNECTED' | 'DISCONNECTED' | 'AUTHENTICATION_REQUIRED';
+export type ZebuAuthFlowMode = 'LEGACY_NOREN' | 'OAUTH_BEARER';
+
+export interface ZebuGenAcsTokParams {
+  uid: string;
+  oauthClientId: string; // e.g. Z56004_U
+  apiSecret: string; // 64-char secret from go.mynt.in
+  code: string; // auth code from OAuthlogin redirect
+}
+
+export interface ZebuGenAcsTokResponse {
+  stat?: 'Ok' | 'Not_Ok';
+  access_token?: string;
+  susertoken?: string;
+  actoken?: string;
+  refresh_token?: string;
+  actid?: string;
+  uid?: string;
+  uname?: string;
+  brkname?: string;
+  exarr?: string[];
+  prarr?: Array<{ prd?: string; s_prdt_ali?: string; exch?: string[] }>;
+  emsg?: string;
+}
 
 export interface ZebuQuickAuthParams {
   uid: string;
@@ -43,6 +66,12 @@ export interface ZebuLimitsResponse {
   unclearedcash?: string;
   marginused?: string;
   mtomcurper?: string;
+  brokerage?: string;
+  brkage_d_m?: string;
+  premium?: string;
+  premium_d_m?: string;
+  peak_mar?: string;
+  turnover?: string;
   emsg?: string;
 }
 
@@ -147,6 +176,26 @@ export interface ZebuCancelOrderResponse {
   emsg?: string;
 }
 
+export interface ZebuModifyOrderParams {
+  uid: string;
+  exch: string;
+  norenordno: string;
+  tsym: string;
+  qty: string;
+  prctyp: 'LMT' | 'MKT' | 'SL-LMT' | 'SL-MKT';
+  prc: string;
+  trgprc?: string;
+  prd?: string;
+  ret?: 'DAY' | 'IOC' | 'EOS';
+}
+
+export interface ZebuModifyOrderResponse {
+  stat: 'Ok' | 'Not_Ok';
+  result?: string;
+  request_time?: string;
+  emsg?: string;
+}
+
 export interface ZebuOrderBookItem {
   stat?: string;
   norenordno: string;
@@ -192,12 +241,19 @@ export interface ZebuPositionBookItem {
   tsym: string;
   token: string;
   prd: string;
+  ls?: string;
   netqty: string;
   netavgprc?: string;
   daybuyqty?: string;
   daysellqty?: string;
   daybuyavgprc?: string;
   daysellavgprc?: string;
+  daybuyamt?: string;
+  daysellamt?: string;
+  totbuyamt?: string;
+  totsellamt?: string;
+  totbuyavgprc?: string;
+  totsellavgprc?: string;
   lp?: string;
   urmtom?: string;
   rpnl?: string;
@@ -243,6 +299,9 @@ export class ZebuApiError extends Error {
 }
 
 export interface IBrokerClient {
+  setAuthMode?(mode: ZebuAuthFlowMode): void;
+  getAuthMode?(): ZebuAuthFlowMode;
+  generateAccessToken?(params: ZebuGenAcsTokParams): Promise<ZebuGenAcsTokResponse>;
   quickAuth(params: ZebuQuickAuthParams): Promise<ZebuQuickAuthResponse>;
   getUserDetails(uid: string, jKey: string): Promise<ZebuUserDetailsResponse>;
   getLimits(uid: string, actid: string, jKey: string): Promise<ZebuLimitsResponse>;
@@ -252,6 +311,7 @@ export interface IBrokerClient {
   getQuotes(uid: string, exch: string, token: string, jKey: string): Promise<ZebuQuoteResponse>;
   getTPSeries(uid: string, exch: string, token: string, stEpochSec: number, etEpochSec: number, intrv: string, jKey: string): Promise<ZebuTPSeriesBar[]>;
   placeOrder(params: ZebuPlaceOrderParams, jKey: string): Promise<ZebuPlaceOrderResponse>;
+  modifyOrder?(params: ZebuModifyOrderParams, jKey: string): Promise<ZebuModifyOrderResponse>;
   cancelOrder(uid: string, norenordno: string, jKey: string): Promise<ZebuCancelOrderResponse>;
   getOrderBook(uid: string, jKey: string): Promise<ZebuOrderBookItem[]>;
   getSingleOrderHistory(uid: string, norenordno: string, jKey: string): Promise<ZebuOrderBookItem[]>;

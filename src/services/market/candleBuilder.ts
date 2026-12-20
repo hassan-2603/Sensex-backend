@@ -45,11 +45,30 @@ export class CandleBuilder extends EventEmitter {
     return [...(this.completedCandles.get(seriesType) ?? [])];
   }
 
-  public loadHistoricalCandles(seriesType: CandleSeriesType, bars: CandleBar[]): void {
-    const sorted = [...bars]
-      .map((b) => ({ ...b, isComplete: true }))
-      .sort((a, b) => a.minuteStart.getTime() - b.minuteStart.getTime());
+  public loadHistoricalCandles(seriesType: CandleSeriesType, bars: CandleBar[], currentMinuteStart?: Date): void {
+    const byEpoch = new Map<number, CandleBar>();
+    const cutoffMs = currentMinuteStart ? floorToMinute(currentMinuteStart).getTime() : Number.POSITIVE_INFINITY;
+
+    let activeBar: CandleBar | null = null;
+    for (const bar of bars) {
+      const minuteMs = floorToMinute(bar.minuteStart).getTime();
+      if (minuteMs === cutoffMs) {
+        activeBar = { ...bar, minuteStart: new Date(minuteMs), isComplete: false };
+      } else if (minuteMs < cutoffMs) {
+        byEpoch.set(minuteMs, { ...bar, minuteStart: new Date(minuteMs), isComplete: true });
+      }
+    }
+
+    const sorted = Array.from(byEpoch.values()).sort((a, b) => a.minuteStart.getTime() - b.minuteStart.getTime());
     this.completedCandles.set(seriesType, sorted);
+
+    // Preserve/seed the current forming minute candle if no live tick has updated it yet
+    if (activeBar) {
+      const existingCurrent = this.currentCandles.get(seriesType);
+      if (!existingCurrent || existingCurrent.minuteStart.getTime() < activeBar.minuteStart.getTime()) {
+        this.currentCandles.set(seriesType, activeBar);
+      }
+    }
   }
 
   public ingestPrice(params: {

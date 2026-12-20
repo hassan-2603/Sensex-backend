@@ -53,6 +53,18 @@ export function istToUtcDate(dateString, hhmm, seconds = 0) {
 export function floorToMinute(date) {
     return new Date(Math.floor(date.getTime() / 60_000) * 60_000);
 }
+/**
+ * Computes the next 06:00:00 AM IST timestamp normalized to UTC Date.
+ * Zebu / Noren sessions reset daily at BOD (~06:00 AM IST).
+ */
+export function getNext0600IstUtc(now = systemClock.now()) {
+    const ist = getIstParts(now);
+    const today0600 = istToUtcDate(ist.dateString, '06:00', 0);
+    if (now.getTime() < today0600.getTime()) {
+        return today0600;
+    }
+    return new Date(today0600.getTime() + 24 * 60 * 60 * 1000);
+}
 // Strategy time windows in minutes since midnight IST
 export const MARKET_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
 export const SIGNAL_WINDOW_START_MIN = 9 * 60 + 20; // 09:20 IST

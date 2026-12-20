@@ -73,27 +73,19 @@ export function createStrategyRouter(
         return;
       }
 
-      // Enforce strict pre-checks before enabling LIVE_AUTO
+      // Enforce parity policy & explicit modal confirmation before enabling LIVE_AUTO
+      // (Live broker auth & BFO segment are strictly enforced at order-execution time so user can pre-configure LIVE_AUTO before market open)
       if (data.tradingMode === 'LIVE_AUTO') {
-        const session = zebuAccount.getActiveSession();
-        if (!session) {
-          res.status(400).json({ error: 'Cannot enable LIVE AUTO MODE: Zebu account is not authenticated.' });
-          return;
-        }
-        if (!session.enabledExchanges.includes('BFO')) {
-          res.status(400).json({ error: 'Cannot enable LIVE AUTO MODE: BFO exchange segment is not enabled on account.' });
-          return;
-        }
         const parityConfirmed = data.parityPolicyConfirmed ?? current.parityPolicyConfirmed;
         if (!parityConfirmed) {
           res.status(400).json({
-            error: 'Cannot enable LIVE AUTO MODE: You must explicitly confirm the Synthetic Parity Strike Policy first.',
+            error: 'Cannot enable LIVE AUTO MODE: Please confirm the Synthetic Parity Strike Policy checkbox first.',
           });
           return;
         }
         if (!data.liveAutoExplicitConfirm) {
           res.status(400).json({
-            error: 'Explicit user confirmation dialog approval (liveAutoExplicitConfirm: true) is required to enable LIVE AUTO MODE.',
+            error: 'Explicit confirmation dialog approval is required to enable LIVE AUTO MODE.',
           });
           return;
         }

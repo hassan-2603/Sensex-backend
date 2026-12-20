@@ -1,11 +1,17 @@
 import { env } from '../../config/env.js';
-import { sha256Hex } from '../../utils/crypto.js';
+import { resolveTotp, sha256Hex } from '../../utils/crypto.js';
 import { logger } from '../../utils/logger.js';
+import { BrokerOrderRateLimiter } from '../execution/orderRateLimiter.js';
 import {
   IBrokerClient,
   ZebuApiError,
+  ZebuAuthFlowMode,
   ZebuCancelOrderResponse,
+  ZebuGenAcsTokParams,
+  ZebuGenAcsTokResponse,
   ZebuLimitsResponse,
+  ZebuModifyOrderParams,
+  ZebuModifyOrderResponse,
   ZebuOptionChainResponse,
   ZebuOrderBookItem,
   ZebuPlaceOrderParams,
@@ -27,19 +33,47 @@ import {
  * SHA-256 credential hashing, timeout protection, rate-limit handling, and session-expiry detection.
  */
 export class ZebuRestClient implements IBrokerClient {
-  private readonly baseUrl: string;
+  private readonly legacyBaseUrl: string;
+  private readonly oauthBaseUrl: string;
   private readonly timeoutMs: number;
+  private readonly orderRateLimiter = new BrokerOrderRateLimiter(8, 115, 1000);
+  private authMode: ZebuAuthFlowMode = 'LEGACY_NOREN';
 
-  constructor(baseUrl: string = env.ZEBU_REST_BASE_URL, timeoutMs: number = env.ZEBU_REQUEST_TIMEOUT_MS) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
+  constructor(
+    baseUrl: string = env.ZEBU_REST_BASE_URL,
+    timeoutMs: number = env.ZEBU_REQUEST_TIMEOUT_MS,
+    oauthBaseUrl: string = 'https://go.mynt.in/NorenWClientAPI'
+  ) {
+    this.legacyBaseUrl = baseUrl.replace(/\/+$/, '');
+    this.oauthBaseUrl = oauthBaseUrl.replace(/\/+$/, '');
     this.timeoutMs = timeoutMs;
   }
 
+  public setAuthMode(mode: ZebuAuthFlowMode): void {
+    this.authMode = mode;
+  }
+
+  public getAuthMode(): ZebuAuthFlowMode {
+    return this.authMode;
+  }
+
   private async postNoren<T>(endpoint: string, jData: Record<string, unknown>, jKey?: string): Promise<T> {
-    const url = `${this.baseUrl}/${endpoint}`;
-    const bodyParts = [`jData=${encodeURIComponent(JSON.stringify(jData))}`];
+    const isOAuth = this.authMode === 'OAUTH_BEARER' && endpoint !== 'QuickAuth';
+    const rootUrl = isOAuth ? this.oauthBaseUrl : this.legacyBaseUrl;
+    const url = `${rootUrl}/${endpoint}`;
+
+    // Never mix legacy jKey with OAuth Bearer token flow
+    const bodyParts = [`jData=${JSON.stringify(jData)}`];
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    };
+
     if (jKey) {
-      bodyParts.push(`jKey=${encodeURIComponent(jKey)}`);
+      if (isOAuth) {
+        headers['Authorization'] = `Bearer ${jKey}`;
+      } else {
+        bodyParts.push(`jKey=${jKey}`);
+      }
     }
     const body = bodyParts.join('&');
 
@@ -49,9 +83,7 @@ export class ZebuRestClient implements IBrokerClient {
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
+        headers,
         body,
         signal: controller.signal,
       });
@@ -60,15 +92,14 @@ export class ZebuRestClient implements IBrokerClient {
         throw new ZebuApiError(`Zebu API rate limit exceeded on ${endpoint}`, 'RATE_LIMITED');
       }
 
-      if (res.status === 401 || res.status === 403) {
-        throw new ZebuApiError(`Zebu API authentication rejected (${res.status}) on ${endpoint}`, 'AUTH_EXPIRED');
-      }
-
       const text = await res.text();
       let parsed: unknown;
       try {
         parsed = JSON.parse(text);
       } catch {
+        if (res.status === 401 || res.status === 403) {
+          throw new ZebuApiError(`Zebu API authentication rejected (${res.status}) on ${endpoint}`, 'AUTH_EXPIRED', text.slice(0, 300));
+        }
         throw new ZebuApiError(
           `Non-JSON response from Zebu ${endpoint} (HTTP ${res.status})`,
           'INVALID_RESPONSE',
@@ -84,6 +115,12 @@ export class ZebuRestClient implements IBrokerClient {
           (emsg.includes('session expired') || emsg.includes('invalid session') || emsg.includes('session key'))
         ) {
           throw new ZebuApiError(obj.emsg ?? 'Zebu session expired', 'AUTH_EXPIRED', parsed);
+        }
+        if ((res.status === 401 || res.status === 403) && !obj.emsg) {
+          throw new ZebuApiError(`Zebu API authentication rejected (${res.status}) on ${endpoint}`, 'AUTH_EXPIRED', parsed);
+        }
+        if (res.status >= 400 && obj.emsg && endpoint !== 'QuickAuth') {
+          throw new ZebuApiError(obj.emsg, res.status === 401 || res.status === 403 ? 'AUTH_EXPIRED' : 'BROKER_REJECTED', parsed);
         }
       }
 
@@ -106,16 +143,40 @@ export class ZebuRestClient implements IBrokerClient {
     }
   }
 
+  async generateAccessToken(params: ZebuGenAcsTokParams): Promise<ZebuGenAcsTokResponse> {
+    const uid = params.uid.trim().toUpperCase();
+    const oauthClientId = params.oauthClientId.trim();
+    const apiSecret = params.apiSecret.trim();
+    const code = params.code.trim();
+    const checksum = sha256Hex(`${oauthClientId}${apiSecret}${code}`);
+
+    const prevMode = this.authMode;
+    this.authMode = 'OAUTH_BEARER';
+    try {
+      return await this.postNoren<ZebuGenAcsTokResponse>('GenAcsTok', {
+        code,
+        checksum,
+        uid,
+      });
+    } catch (err) {
+      this.authMode = prevMode;
+      throw err;
+    }
+  }
+
   async quickAuth(params: ZebuQuickAuthParams): Promise<ZebuQuickAuthResponse> {
-    const uid = params.uid.trim();
+    this.authMode = 'LEGACY_NOREN';
+    // Noren OMS / Zebu MYNT requires uppercase Client ID (uid) and Vendor Code (vc)
+    const uid = params.uid.trim().toUpperCase();
+    const vc = params.vc.trim().toUpperCase();
     const jData = {
       apkversion: params.apkversion ?? env.ZEBU_APK_VERSION,
       uid,
       pwd: sha256Hex(params.pwd),
-      factor2: params.factor2.trim(),
-      vc: params.vc.trim(),
+      factor2: resolveTotp(params.factor2),
+      vc,
       appkey: sha256Hex(`${uid}|${params.apiKey.trim()}`),
-      imei: params.imei ?? env.ZEBU_IMEI,
+      imei: params.imei?.trim() || 'abc1234',
       source: params.source ?? env.ZEBU_SOURCE,
     };
     return this.postNoren<ZebuQuickAuthResponse>('QuickAuth', jData);
@@ -186,6 +247,7 @@ export class ZebuRestClient implements IBrokerClient {
   }
 
   async placeOrder(params: ZebuPlaceOrderParams, jKey: string): Promise<ZebuPlaceOrderResponse> {
+    await this.orderRateLimiter.acquire();
     return this.postNoren<ZebuPlaceOrderResponse>(
       'PlaceOrder',
       {
@@ -208,7 +270,28 @@ export class ZebuRestClient implements IBrokerClient {
     );
   }
 
+  async modifyOrder(params: ZebuModifyOrderParams, jKey: string): Promise<ZebuModifyOrderResponse> {
+    await this.orderRateLimiter.acquire();
+    return this.postNoren<ZebuModifyOrderResponse>(
+      'ModifyOrder',
+      {
+        uid: params.uid,
+        exch: params.exch,
+        norenordno: params.norenordno,
+        tsym: params.tsym,
+        qty: params.qty,
+        prctyp: params.prctyp,
+        prc: params.prc,
+        ...(params.trgprc ? { trgprc: params.trgprc } : {}),
+        ...(params.prd ? { prd: params.prd } : {}),
+        ...(params.ret ? { ret: params.ret } : {}),
+      },
+      jKey
+    );
+  }
+
   async cancelOrder(uid: string, norenordno: string, jKey: string): Promise<ZebuCancelOrderResponse> {
+    await this.orderRateLimiter.acquire();
     return this.postNoren<ZebuCancelOrderResponse>('CancelOrder', { uid, norenordno }, jKey);
   }
 

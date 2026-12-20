@@ -2,7 +2,9 @@ import crypto from 'crypto';
 import { prisma } from '../../db/prisma.js';
 import { calculateWeightedAveragePrice, Decimal, roundToTickSize } from '../../utils/decimal.js';
 import { auditLogger } from '../audit/auditLogger.js';
+import { DEFAULT_BFO_SENSEX_FREEZE_QTY, splitByFreezeQuantity } from '../multistrike/multiStrikeEngine.js';
 import { ZebuApiError } from '../zebu/types.js';
+import { BrokerOrderRateLimiter } from './orderRateLimiter.js';
 function mapBrokerStatus(rawStatus) {
     const s = rawStatus.toUpperCase();
     if (s === 'COMPLETE' || s === 'TRADED')
@@ -28,9 +30,13 @@ function mapBrokerStatus(rawStatus) {
 export class OrderExecutionEngine {
     brokerClient;
     zebuAccount;
+    orderRateLimiter = new BrokerOrderRateLimiter(8, 115, 1000); // Strictly < 10 orders/second
     constructor(brokerClient, zebuAccount) {
         this.brokerClient = brokerClient;
         this.zebuAccount = zebuAccount;
+    }
+    async enforceOrderRateLimit() {
+        await this.orderRateLimiter.acquire();
     }
     async submitAndVerifyOrder(req) {
         // 1. Idempotency check: if order with this idempotencyKey already exists, return its verified state
@@ -119,6 +125,7 @@ export class OrderExecutionEngine {
                 requestedPrice: limitPrice?.toFixed(2) ?? 'MKT',
                 purpose: req.purpose,
             });
+            await this.enforceOrderRateLimit();
             const res = await this.brokerClient.placeOrder({
                 uid: session.clientId,
                 actid: session.accountId,
@@ -316,12 +323,51 @@ export class OrderExecutionEngine {
     }
     /**
      * Verifies actual order status and fills from broker OrderBook + TradeBook.
+     * Polls briefly if the order is still PENDING/OPEN on the exchange so filled slices
+     * are accurately captured (never returning 0 filled from a 1ms race).
      */
     async verifyOrderExecution(internalOrderId, brokerOrderId, uid, actid, jKey, requestedQuantity) {
-        const orderBook = await this.brokerClient.getOrderBook(uid, jKey);
-        const tradeBook = await this.brokerClient.getTradeBook(uid, actid, jKey);
-        const obItem = orderBook.find((o) => o.norenordno === brokerOrderId);
-        const fills = tradeBook.filter((t) => t.norenordno === brokerOrderId);
+        const maxAttempts = 2;
+        const pollDelayMs = 200;
+        let obItem;
+        let fills = [];
+        let filledQuantity = 0;
+        let pendingQuantity = requestedQuantity;
+        let avgFillPrice = null;
+        let status = 'PENDING';
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            if (attempt > 0) {
+                await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
+            }
+            const [orderBook, tradeBook] = await Promise.all([
+                this.brokerClient.getOrderBook(uid, jKey),
+                this.brokerClient.getTradeBook(uid, actid, jKey),
+            ]);
+            obItem = orderBook.find((o) => o.norenordno === brokerOrderId);
+            fills = tradeBook.filter((t) => t.norenordno === brokerOrderId);
+            const weighted = calculateWeightedAveragePrice(fills.map((f) => ({ quantity: Number(f.flqty), price: f.flprc })));
+            const obFilled = obItem?.fillshares ? Number(obItem.fillshares) : 0;
+            filledQuantity = Math.max(weighted.totalQty, obFilled);
+            pendingQuantity = Math.max(0, requestedQuantity - filledQuantity);
+            avgFillPrice = null;
+            if (weighted.totalQty > 0) {
+                avgFillPrice = weighted.weightedAvgPrice;
+            }
+            else if (obItem?.avgprc && Number(obItem.avgprc) > 0) {
+                avgFillPrice = new Decimal(obItem.avgprc);
+            }
+            status = obItem ? mapBrokerStatus(obItem.status) : 'PENDING';
+            if (filledQuantity > 0 && filledQuantity < requestedQuantity && status !== 'CANCELLED' && status !== 'REJECTED') {
+                status = 'PARTIALLY_FILLED';
+            }
+            else if (filledQuantity >= requestedQuantity && requestedQuantity > 0) {
+                status = 'COMPLETE';
+            }
+            // Stop polling immediately once order reaches a terminal state
+            if (status === 'COMPLETE' || status === 'REJECTED' || status === 'CANCELLED') {
+                break;
+            }
+        }
         // Record individual verified fills idempotently
         for (const f of fills) {
             const fillQty = Number(f.flqty);
@@ -341,24 +387,6 @@ export class OrderExecutionEngine {
                     update: {},
                 });
             }
-        }
-        const weighted = calculateWeightedAveragePrice(fills.map((f) => ({ quantity: Number(f.flqty), price: f.flprc })));
-        const obFilled = obItem?.fillshares ? Number(obItem.fillshares) : 0;
-        const filledQuantity = Math.max(weighted.totalQty, obFilled);
-        const pendingQuantity = Math.max(0, requestedQuantity - filledQuantity);
-        let avgFillPrice = null;
-        if (weighted.totalQty > 0) {
-            avgFillPrice = weighted.weightedAvgPrice;
-        }
-        else if (obItem?.avgprc && Number(obItem.avgprc) > 0) {
-            avgFillPrice = new Decimal(obItem.avgprc);
-        }
-        let status = obItem ? mapBrokerStatus(obItem.status) : 'PENDING';
-        if (filledQuantity > 0 && filledQuantity < requestedQuantity && status !== 'CANCELLED' && status !== 'REJECTED') {
-            status = 'PARTIALLY_FILLED';
-        }
-        else if (filledQuantity >= requestedQuantity && requestedQuantity > 0) {
-            status = 'COMPLETE';
         }
         const rejectionReason = obItem?.rejreason || undefined;
         await prisma.orders.update({
@@ -382,6 +410,546 @@ export class OrderExecutionEngine {
             averageFillPrice: avgFillPrice,
             isSimulated: false,
             rejectionReason,
+        };
+    }
+    /**
+     * Computes valid BSE BFO SL-LMT SELL trigger and limit prices rounded to contract tick size.
+     * Per user specification:
+     * - INITIAL SL (-50%): Trigger = exact website SL (e.g. 250), Limit = Trigger - ₹5.00 (e.g. 245) [5 pts inner side]
+     * - BREAKEVEN SL:      Limit   = exact website SL (e.g. 500), Trigger = Limit + ₹5.00 (e.g. 505) [5 pts outer side]
+     */
+    computeBrokerSlPrices(websiteSlPrice, tickSize, slMode = 'INITIAL') {
+        if (slMode === 'BREAKEVEN') {
+            const prc = Decimal.max(tickSize, roundToTickSize(websiteSlPrice, tickSize, 'NEAREST'));
+            const trg = roundToTickSize(prc.plus(5), tickSize, 'NEAREST');
+            return {
+                triggerStr: trg.toFixed(2),
+                limitStr: prc.toFixed(2),
+            };
+        }
+        // INITIAL SL (-50%): Trigger at exact SL, Limit 5 points below Trigger
+        const trg = Decimal.max(tickSize, roundToTickSize(websiteSlPrice, tickSize, 'NEAREST'));
+        let prc = Decimal.max(tickSize, roundToTickSize(trg.minus(5), tickSize, 'DOWN'));
+        if (prc.gte(trg) && trg.gt(tickSize)) {
+            prc = trg.minus(tickSize);
+        }
+        return {
+            triggerStr: trg.toFixed(2),
+            limitStr: prc.toFixed(2),
+        };
+    }
+    /**
+     * Places exchange-side resting SL-LMT SELL orders on Zebu MYNT immediately after entry fill,
+     * sliced by exchange freeze quantity (<= 1,000 units) and strictly rate-limited (< 10 orders/sec).
+     */
+    async placeBrokerStopLossOrders(params) {
+        if (params.tradingMode === 'PAPER' || params.quantity <= 0) {
+            return { placedOrderIds: [], failedSlices: 0 };
+        }
+        const session = this.zebuAccount.getActiveSession();
+        if (!session) {
+            await auditLogger.log('WARNING', 'STOPLOSS', `Cannot place MYNT SL-LMT for ${params.contract.tradingSymbol}: Zebu session not active.`);
+            return { placedOrderIds: [], failedSlices: 1 };
+        }
+        const freezeQty = params.contract.freezeQty && params.contract.freezeQty >= params.contract.lotSize
+            ? params.contract.freezeQty
+            : DEFAULT_BFO_SENSEX_FREEZE_QTY;
+        const slices = params.quantity % params.contract.lotSize === 0
+            ? splitByFreezeQuantity(params.quantity, params.contract.lotSize, freezeQty)
+            : [params.quantity];
+        const slMode = params.label === 'Breakeven' ? 'BREAKEVEN' : 'INITIAL';
+        const { triggerStr, limitStr } = this.computeBrokerSlPrices(params.stopLossTriggerPrice, params.contract.tickSize, slMode);
+        const remarksTag = `SX_SL_${params.positionId.slice(-10)}`;
+        const placedOrderIds = [];
+        let failedSlices = 0;
+        for (const sliceQty of slices) {
+            try {
+                await this.enforceOrderRateLimit();
+                const res = await this.brokerClient.placeOrder({
+                    uid: session.clientId,
+                    actid: session.accountId,
+                    exch: params.contract.exchange,
+                    tsym: params.contract.tradingSymbol,
+                    qty: String(sliceQty),
+                    prc: limitStr,
+                    trgprc: triggerStr,
+                    prd: params.productType,
+                    trantype: 'S',
+                    prctyp: 'SL-LMT',
+                    ret: 'DAY',
+                    remarks: remarksTag,
+                }, session.sessionToken);
+                if (res.stat === 'Ok' && res.norenordno) {
+                    placedOrderIds.push(res.norenordno);
+                    // Persist resting MYNT SL-LMT in Orders table so Order Book shows all SL/BE SELL orders & fills
+                    if (params.tradingDayId && params.tradingDate) {
+                        try {
+                            await prisma.orders.upsert({
+                                where: { idempotencyKey: `MYNT_SL_${res.norenordno}` },
+                                create: {
+                                    idempotencyKey: `MYNT_SL_${res.norenordno}`,
+                                    strategyId: 'SENSEX_MOMENTUM_V1',
+                                    tradingDayId: params.tradingDayId,
+                                    tradingDate: params.tradingDate,
+                                    contractId: params.contract.id ?? null,
+                                    tradingMode: params.tradingMode,
+                                    isSimulated: false,
+                                    brokerTradingSymbol: params.contract.tradingSymbol,
+                                    instrumentToken: params.contract.token,
+                                    exchange: params.contract.exchange,
+                                    optionType: params.contract.optionType,
+                                    strike: params.contract.strike,
+                                    expiry: params.contract.expiryDate,
+                                    transactionType: 'SELL',
+                                    productType: params.productType,
+                                    priceType: 'SL-LMT',
+                                    requestedPrice: limitStr,
+                                    requestedQuantity: sliceQty,
+                                    filledQuantity: 0,
+                                    pendingQuantity: sliceQty,
+                                    brokerOrderId: res.norenordno,
+                                    status: 'OPEN',
+                                    purpose: slMode === 'BREAKEVEN' ? 'EXIT_BREAKEVEN' : 'EXIT_INITIAL_SL',
+                                },
+                                update: {},
+                            });
+                        }
+                        catch {
+                            // non-fatal audit persistence
+                        }
+                    }
+                }
+                else {
+                    failedSlices += 1;
+                    await auditLogger.log('WARNING', 'STOPLOSS', `MYNT SL-LMT slice rejected for ${params.contract.tradingSymbol} qty=${sliceQty}: ${res.emsg ?? 'unknown'}`, { positionId: params.positionId });
+                }
+            }
+            catch (err) {
+                failedSlices += 1;
+                await auditLogger.log('WARNING', 'STOPLOSS', `MYNT SL-LMT slice error for ${params.contract.tradingSymbol} qty=${sliceQty}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId });
+            }
+        }
+        await auditLogger.log(failedSlices === 0 ? 'SUCCESS' : 'WARNING', 'STOPLOSS', `MYNT ${params.label ?? 'Initial'} SL-LMT placed for ${params.contract.tradingSymbol}: ${placedOrderIds.length}/${slices.length} slice(s) @ trigger ₹${triggerStr}, limit ₹${limitStr}`, { positionId: params.positionId, placedOrderIds, failedSlices });
+        return { placedOrderIds, failedSlices };
+    }
+    /**
+     * Idempotently ensures 100% of `targetQuantity` for a contract is covered by resting MYNT SL-LMT orders.
+     * Checks live Zebu OrderBook first and places ONLY the uncovered delta (`targetQuantity - alreadyCoveredQty`),
+     * so it can NEVER double-place SL orders when delayed LMT BUY slices finish filling.
+     */
+    async ensureBrokerStopLossCoverage(params) {
+        if (params.tradingMode === 'PAPER' || params.targetQuantity <= 0) {
+            return { alreadyCovered: 0, newlyPlacedOrders: 0, failedSlices: 0 };
+        }
+        const session = this.zebuAccount.getActiveSession();
+        if (!session) {
+            return { alreadyCovered: 0, newlyPlacedOrders: 0, failedSlices: 0 };
+        }
+        const slMode = params.breakevenActivated ? 'BREAKEVEN' : 'INITIAL';
+        const { triggerStr, limitStr } = this.computeBrokerSlPrices(params.stopLossTriggerPrice, params.contract.tickSize, slMode);
+        const orderBook = await this.brokerClient.getOrderBook(session.clientId, session.sessionToken);
+        const pendingSlOrders = orderBook.filter((o) => o.exch === params.contract.exchange &&
+            o.tsym === params.contract.tradingSymbol &&
+            o.trantype === 'S' &&
+            ['TRIGGER_PENDING', 'OPEN', 'PENDING', 'OPEN PENDING'].includes((o.status ?? '').toUpperCase()));
+        // Keep ALL existing slices of this leg aligned to the exact same updated average SL trigger & limit
+        if (this.brokerClient.modifyOrder) {
+            for (const o of pendingSlOrders) {
+                const curTrg = o.trgprc ? Number(o.trgprc).toFixed(2) : '';
+                const curPrc = o.prc ? Number(o.prc).toFixed(2) : '';
+                if (curTrg !== triggerStr || curPrc !== limitStr) {
+                    try {
+                        await this.enforceOrderRateLimit();
+                        const modRes = await this.brokerClient.modifyOrder({
+                            uid: session.clientId,
+                            exch: o.exch,
+                            norenordno: o.norenordno,
+                            tsym: o.tsym,
+                            qty: o.qty,
+                            prctyp: 'SL-LMT',
+                            prc: limitStr,
+                            trgprc: triggerStr,
+                            prd: o.prd ?? params.productType,
+                            ret: 'DAY',
+                        }, session.sessionToken);
+                        if (modRes.stat === 'Ok') {
+                            try {
+                                await prisma.orders.updateMany({
+                                    where: { brokerOrderId: o.norenordno },
+                                    data: {
+                                        purpose: slMode === 'BREAKEVEN' ? 'EXIT_BREAKEVEN' : 'EXIT_INITIAL_SL',
+                                        requestedPrice: limitStr,
+                                    },
+                                });
+                            }
+                            catch {
+                                // non-fatal
+                            }
+                        }
+                    }
+                    catch {
+                        // non-fatal; existing SL slice still protects position
+                    }
+                }
+            }
+        }
+        const alreadyCovered = pendingSlOrders.reduce((sum, o) => sum + Math.max(0, Number(o.qty ?? 0)), 0);
+        const missingQty = Math.max(0, params.targetQuantity - alreadyCovered);
+        if (missingQty <= 0) {
+            return { alreadyCovered, newlyPlacedOrders: 0, failedSlices: 0 };
+        }
+        const res = await this.placeBrokerStopLossOrders({
+            tradingMode: params.tradingMode,
+            tradingDayId: params.tradingDayId,
+            tradingDate: params.tradingDate,
+            positionId: params.positionId,
+            contract: params.contract,
+            quantity: missingQty,
+            stopLossTriggerPrice: params.stopLossTriggerPrice,
+            productType: params.productType,
+            label: params.breakevenActivated ? 'Breakeven' : 'Initial',
+        });
+        return {
+            alreadyCovered,
+            newlyPlacedOrders: res.placedOrderIds.length,
+            failedSlices: res.failedSlices,
+        };
+    }
+    /**
+     * Modifies all resting TRIGGER_PENDING / OPEN MYNT SL-LMT orders for a position upward to Breakeven
+     * when +30% activates (strictly < 10 orders/sec). If no resting SL order exists, places fresh SL-LMT orders
+     * after checking actual live broker netqty.
+     */
+    async modifyBrokerStopLossToBreakeven(params) {
+        if (params.tradingMode === 'PAPER' || params.openQuantity <= 0) {
+            return { modifiedCount: 0, failedCount: 0 };
+        }
+        const session = this.zebuAccount.getActiveSession();
+        if (!session)
+            return { modifiedCount: 0, failedCount: 0 };
+        const { triggerStr, limitStr } = this.computeBrokerSlPrices(params.breakevenPrice, params.contract.tickSize, 'BREAKEVEN');
+        let modifiedCount = 0;
+        let failedCount = 0;
+        try {
+            const orderBook = await this.brokerClient.getOrderBook(session.clientId, session.sessionToken);
+            const pendingSlOrders = orderBook.filter((o) => o.exch === params.contract.exchange &&
+                o.tsym === params.contract.tradingSymbol &&
+                o.trantype === 'S' &&
+                ['TRIGGER_PENDING', 'OPEN', 'PENDING', 'OPEN PENDING'].includes((o.status ?? '').toUpperCase()));
+            if (pendingSlOrders.length > 0 && this.brokerClient.modifyOrder) {
+                for (const o of pendingSlOrders) {
+                    try {
+                        await this.enforceOrderRateLimit();
+                        const res = await this.brokerClient.modifyOrder({
+                            uid: session.clientId,
+                            exch: o.exch,
+                            norenordno: o.norenordno,
+                            tsym: o.tsym,
+                            qty: o.qty,
+                            prctyp: 'SL-LMT',
+                            prc: limitStr,
+                            trgprc: triggerStr,
+                            prd: o.prd ?? params.productType,
+                            ret: 'DAY',
+                        }, session.sessionToken);
+                        if (res.stat === 'Ok') {
+                            modifiedCount += 1;
+                            try {
+                                await prisma.orders.updateMany({
+                                    where: { brokerOrderId: o.norenordno },
+                                    data: { purpose: 'EXIT_BREAKEVEN', requestedPrice: limitStr },
+                                });
+                            }
+                            catch {
+                                // non-fatal
+                            }
+                        }
+                        else {
+                            failedCount += 1;
+                            await auditLogger.log('WARNING', 'BREAKEVEN', `MYNT ModifyOrder failed for ${o.norenordno}: ${res.emsg ?? 'unknown'}`, { positionId: params.positionId, norenordno: o.norenordno });
+                        }
+                    }
+                    catch (err) {
+                        failedCount += 1;
+                        await auditLogger.log('WARNING', 'BREAKEVEN', `MYNT ModifyOrder error for ${o.norenordno}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId, norenordno: o.norenordno });
+                    }
+                }
+                await auditLogger.log(failedCount === 0 ? 'SUCCESS' : 'WARNING', 'BREAKEVEN', `MYNT SL-LMT moved to Breakeven for ${params.contract.tradingSymbol}: ${modifiedCount}/${pendingSlOrders.length} slice(s) modified to trigger ₹${triggerStr}, limit ₹${limitStr}`, { positionId: params.positionId, modifiedCount, failedCount });
+                return { modifiedCount, failedCount };
+            }
+            // No resting SL orders found on MYNT (e.g. after restart) -> verify broker netqty and place fresh BE SL-LMT
+            const posBook = await this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken);
+            const brokerPos = posBook.find((p) => p.exch === params.contract.exchange && p.tsym === params.contract.tradingSymbol);
+            const brokerNetQty = brokerPos ? Math.max(0, Number(brokerPos.netqty ?? 0)) : 0;
+            const qtyToProtect = Math.min(params.openQuantity, brokerNetQty);
+            if (qtyToProtect > 0) {
+                const placed = await this.placeBrokerStopLossOrders({
+                    tradingMode: params.tradingMode,
+                    positionId: params.positionId,
+                    contract: params.contract,
+                    quantity: qtyToProtect,
+                    stopLossTriggerPrice: params.breakevenPrice,
+                    productType: params.productType,
+                    slBufferPct: params.slBufferPct,
+                    label: 'Breakeven',
+                });
+                return { modifiedCount: placed.placedOrderIds.length, failedCount: placed.failedSlices };
+            }
+        }
+        catch (err) {
+            await auditLogger.log('WARNING', 'BREAKEVEN', `Failed to sync MYNT Breakeven SL for ${params.contract.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId });
+        }
+        return { modifiedCount, failedCount };
+    }
+    /**
+     * Cancels ALL pending/trigger-pending SELL orders AND any unfilled OPEN/PENDING BUY slices
+     * on Zebu MYNT for a contract BEFORE exiting (e.g., before 3:15 PM IST exit, Initial SL, Breakeven SL,
+     * MYNT exchange-side SL close, or manual close), verifies 0 pending SELL orders remain, and returns
+     * the live broker PositionBook netqty so we NEVER get stuck, double-sell, or accidentally buy more after SL hits.
+     */
+    async cancelAllBrokerStopLossOrders(params) {
+        if (params.tradingMode === 'PAPER') {
+            return { cancelledCount: 0, cancelledBuyCount: 0, remainingPendingCount: 0, brokerNetQty: null, brokerSellAvgPrice: null };
+        }
+        const session = this.zebuAccount.getActiveSession();
+        if (!session) {
+            return { cancelledCount: 0, cancelledBuyCount: 0, remainingPendingCount: 0, brokerNetQty: null, brokerSellAvgPrice: null };
+        }
+        const pendingStatuses = new Set(['OPEN', 'PENDING', 'TRIGGER_PENDING', 'OPEN PENDING', 'VALIDATION PENDING']);
+        let cancelledCount = 0;
+        let cancelledBuyCount = 0;
+        let remainingPendingCount = 0;
+        try {
+            const orderBook = await this.brokerClient.getOrderBook(session.clientId, session.sessionToken);
+            const pendingSells = orderBook.filter((o) => o.exch === params.exchange &&
+                o.tsym === params.tradingSymbol &&
+                o.trantype === 'S' &&
+                pendingStatuses.has((o.status ?? '').toUpperCase()));
+            const pendingBuys = orderBook.filter((o) => o.exch === params.exchange &&
+                o.tsym === params.tradingSymbol &&
+                o.trantype === 'B' &&
+                pendingStatuses.has((o.status ?? '').toUpperCase()));
+            for (const o of pendingSells) {
+                try {
+                    await this.enforceOrderRateLimit();
+                    const res = await this.brokerClient.cancelOrder(session.clientId, o.norenordno, session.sessionToken);
+                    if (res.stat === 'Ok') {
+                        cancelledCount += 1;
+                    }
+                }
+                catch (err) {
+                    await auditLogger.log('WARNING', 'EXIT', `CancelOrder error for ${o.norenordno} (${params.tradingSymbol}): ${err instanceof Error ? err.message : String(err)}`);
+                }
+            }
+            // Cancel any unfilled OPEN/PENDING BUY slices so they NEVER fill later after SL/BE/Exit!
+            for (const o of pendingBuys) {
+                try {
+                    await this.enforceOrderRateLimit();
+                    const res = await this.brokerClient.cancelOrder(session.clientId, o.norenordno, session.sessionToken);
+                    if (res.stat === 'Ok') {
+                        cancelledBuyCount += 1;
+                        try {
+                            await prisma.orders.updateMany({
+                                where: { brokerOrderId: o.norenordno },
+                                data: { status: 'CANCELLED', rejectionReason: 'Auto-cancelled unfilled BUY slice on SL/exit' },
+                            });
+                        }
+                        catch {
+                            // non-fatal
+                        }
+                    }
+                }
+                catch (err) {
+                    await auditLogger.log('WARNING', 'EXIT', `CancelOrder error for pending BUY ${o.norenordno} (${params.tradingSymbol}): ${err instanceof Error ? err.message : String(err)}`);
+                }
+            }
+            // Fast verification loop (up to 3 checks x 120ms) to confirm 0 pending SELL orders remain
+            if (pendingSells.length > 0) {
+                for (let check = 0; check < 3; check++) {
+                    await new Promise((r) => setTimeout(r, 120));
+                    const verifyBook = await this.brokerClient.getOrderBook(session.clientId, session.sessionToken);
+                    const stillOpen = verifyBook.filter((o) => o.exch === params.exchange &&
+                        o.tsym === params.tradingSymbol &&
+                        o.trantype === 'S' &&
+                        pendingStatuses.has((o.status ?? '').toUpperCase()));
+                    remainingPendingCount = stillOpen.length;
+                    if (remainingPendingCount === 0)
+                        break;
+                }
+            }
+            // Read live Zebu PositionBook to confirm exact remaining netqty (prevents double-sell if MYNT SL already filled!)
+            const posBook = await this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken);
+            const brokerPos = posBook.find((p) => p.exch === params.exchange && p.tsym === params.tradingSymbol);
+            const brokerNetQty = brokerPos ? Math.max(0, Number(brokerPos.netqty ?? 0)) : 0;
+            const sellAvgRaw = brokerPos?.daysellavgprc && Number(brokerPos.daysellavgprc) > 0
+                ? new Decimal(brokerPos.daysellavgprc)
+                : null;
+            if (cancelledCount > 0 || cancelledBuyCount > 0) {
+                await auditLogger.log('INFO', 'EXIT', `Pre-exit MYNT cleanup for ${params.tradingSymbol}: cancelled ${cancelledCount} pending SELL/SL order(s) and ${cancelledBuyCount} unfilled BUY slice(s), remainingPendingSell=${remainingPendingCount}, brokerNetQty=${brokerNetQty}`);
+            }
+            return { cancelledCount, cancelledBuyCount, remainingPendingCount, brokerNetQty, brokerSellAvgPrice: sellAvgRaw };
+        }
+        catch (err) {
+            await auditLogger.log('WARNING', 'EXIT', `Pre-exit MYNT SL cancellation check failed for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`);
+            return { cancelledCount, cancelledBuyCount, remainingPendingCount, brokerNetQty: null, brokerSellAvgPrice: null };
+        }
+    }
+    /**
+     * Cancels any unfilled OPEN/PENDING BUY slices on Zebu MYNT for a contract (e.g. a 0%-filled sibling leg
+     * when ATM hits SL/Breakeven or at 3:15 PM IST) so stale BUY orders can never fill after the trade is over.
+     */
+    async cancelPendingBrokerBuyOrders(params) {
+        if (params.tradingMode === 'PAPER') {
+            return { cancelledBuyCount: 0 };
+        }
+        const session = this.zebuAccount.getActiveSession();
+        if (!session) {
+            return { cancelledBuyCount: 0 };
+        }
+        const pendingStatuses = new Set(['OPEN', 'PENDING', 'TRIGGER_PENDING', 'OPEN PENDING', 'VALIDATION PENDING']);
+        let cancelledBuyCount = 0;
+        try {
+            const orderBook = await this.brokerClient.getOrderBook(session.clientId, session.sessionToken);
+            const pendingBuys = orderBook.filter((o) => o.exch === params.exchange &&
+                o.tsym === params.tradingSymbol &&
+                o.trantype === 'B' &&
+                pendingStatuses.has((o.status ?? '').toUpperCase()));
+            for (const o of pendingBuys) {
+                try {
+                    await this.enforceOrderRateLimit();
+                    const res = await this.brokerClient.cancelOrder(session.clientId, o.norenordno, session.sessionToken);
+                    if (res.stat === 'Ok') {
+                        cancelledBuyCount += 1;
+                        try {
+                            await prisma.orders.updateMany({
+                                where: { brokerOrderId: o.norenordno },
+                                data: { status: 'CANCELLED', rejectionReason: 'Auto-cancelled unfilled BUY slice on SL/exit' },
+                            });
+                        }
+                        catch {
+                            // non-fatal
+                        }
+                    }
+                }
+                catch (err) {
+                    await auditLogger.log('WARNING', 'EXIT', `CancelOrder error for pending BUY ${o.norenordno} (${params.tradingSymbol}): ${err instanceof Error ? err.message : String(err)}`);
+                }
+            }
+            if (cancelledBuyCount > 0) {
+                await auditLogger.log('INFO', 'EXIT', `Cancelled ${cancelledBuyCount} unfilled pending BUY slice(s) for ${params.tradingSymbol} on SL/exit so they cannot fill later.`);
+            }
+        }
+        catch (err) {
+            await auditLogger.log('WARNING', 'EXIT', `Pending BUY cancellation check failed for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return { cancelledBuyCount };
+    }
+    /**
+     * Fetches REAL realized Gross P&L, exact buy/sell averages, and actual brokerage/charges
+     * directly from Zebu MYNT's `PositionBook` and `Limits` APIs for a closed LIVE leg.
+     * Never estimates charges locally for LIVE trades.
+     */
+    async fetchBrokerRealizedLegFinancials(params) {
+        const fallbackGross = params.fallbackExitPrice.minus(params.fallbackEntryPrice).mul(params.quantity);
+        if (params.tradingMode === 'PAPER') {
+            return {
+                source: 'LOCAL_FALLBACK',
+                entryPrice: params.fallbackEntryPrice,
+                exitPrice: params.fallbackExitPrice,
+                grossPnl: fallbackGross,
+                charges: new Decimal(0),
+                zebuTotalDayCharges: null,
+            };
+        }
+        const session = this.zebuAccount.getActiveSession();
+        if (!session) {
+            return {
+                source: 'LOCAL_FALLBACK',
+                entryPrice: params.fallbackEntryPrice,
+                exitPrice: params.fallbackExitPrice,
+                grossPnl: fallbackGross,
+                charges: new Decimal(0),
+                zebuTotalDayCharges: null,
+            };
+        }
+        let entryPrice = params.fallbackEntryPrice;
+        let exitPrice = params.fallbackExitPrice;
+        let grossPnl = fallbackGross;
+        let legCharges = new Decimal(0);
+        let zebuTotalDayCharges = null;
+        let verifiedFromBroker = false;
+        try {
+            const [posBook, limits] = await Promise.all([
+                this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken),
+                this.brokerClient.getLimits(session.clientId, session.accountId, session.sessionToken),
+            ]);
+            const bp = posBook.find((p) => p.exch === params.exchange && p.tsym === params.tradingSymbol);
+            if (bp) {
+                const buyQty = Number(bp.daybuyqty ?? 0);
+                const buyAmt = Number(bp.daybuyamt ?? 0);
+                if (buyQty > 0 && buyAmt > 0) {
+                    entryPrice = new Decimal(buyAmt).div(buyQty);
+                }
+                else if (bp.daybuyavgprc && Number(bp.daybuyavgprc) > 0) {
+                    entryPrice = new Decimal(bp.daybuyavgprc);
+                }
+                const sellQty = Number(bp.daysellqty ?? 0);
+                const sellAmt = Number(bp.daysellamt ?? 0);
+                if (sellQty > 0 && sellAmt > 0) {
+                    exitPrice = new Decimal(sellAmt).div(sellQty);
+                }
+                else if (bp.daysellavgprc && Number(bp.daysellavgprc) > 0) {
+                    exitPrice = new Decimal(bp.daysellavgprc);
+                }
+                // When broker position is flat (netqty === 0), Zebu's rpnl IS exact realized gross P&L (totsellamt - totbuyamt)
+                if (Number(bp.netqty ?? 0) === 0 && bp.rpnl !== undefined && Number.isFinite(Number(bp.rpnl))) {
+                    grossPnl = new Decimal(bp.rpnl);
+                    verifiedFromBroker = true;
+                }
+                else {
+                    grossPnl = exitPrice.minus(entryPrice).mul(params.quantity);
+                }
+            }
+            if (limits && limits.stat === 'Ok') {
+                const rawBrk = limits.brokerage ?? limits.brkage_d_m;
+                if (rawBrk !== undefined && Number.isFinite(Number(rawBrk))) {
+                    zebuTotalDayCharges = new Decimal(rawBrk).toDecimalPlaces(4);
+                    verifiedFromBroker = true;
+                    // Sum charges already recorded on earlier closed LIVE legs today so all closed legs sum to exact Zebu day total
+                    let alreadyRecorded = new Decimal(0);
+                    try {
+                        const earlierClosed = await prisma.positions.findMany({
+                            where: {
+                                tradingDate: params.tradingDate,
+                                isOpen: false,
+                                isSimulated: false,
+                                id: { not: params.positionId },
+                            },
+                            select: { estimatedCharges: true },
+                        });
+                        for (const row of earlierClosed) {
+                            if (row.estimatedCharges !== null) {
+                                alreadyRecorded = alreadyRecorded.plus(new Decimal(row.estimatedCharges.toString()));
+                            }
+                        }
+                    }
+                    catch {
+                        // Non-fatal in mock DB unit tests without Prisma connection
+                    }
+                    legCharges = Decimal.max(0, zebuTotalDayCharges.minus(alreadyRecorded)).toDecimalPlaces(4);
+                }
+            }
+        }
+        catch (err) {
+            await auditLogger.log('WARNING', 'EXIT', `Could not fetch Zebu PositionBook/Limits financial actuals for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId }, params.tradingDate);
+        }
+        return {
+            source: verifiedFromBroker ? 'ZEBU_LIVE' : 'LOCAL_FALLBACK',
+            entryPrice,
+            exitPrice,
+            grossPnl,
+            charges: legCharges,
+            zebuTotalDayCharges,
         };
     }
 }

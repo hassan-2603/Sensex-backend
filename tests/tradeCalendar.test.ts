@@ -203,4 +203,43 @@ describe('Trade Calendar & Historical Daily Record Tests', () => {
     const preserved = await restartedSvc.getDayDetail('2026-12-02');
     expect(preserved?.summary.finalTradeStatus).toBe('LOSS');
   });
+
+  it('uses exact Zebu actual charges and grossPnlOverride for LIVE trades without local tax estimates', async () => {
+    const svc = new TradeCalendarService();
+    const date = '2026-12-18';
+    tradingDaysDb.set(date, { id: 'td_live_18', tradingDate: date, dayOpenSynthetic: '83823.40', ceTrigger: '84242.52', peTrigger: '83404.28' });
+    capitalSnapDb.set(date, {
+      tradingDate: date,
+      startingCapital: '100000000',
+      availableFunds: '100000000',
+      allocatedCapital: '10000000',
+      actualCapitalUsed: '9995596',
+      remainingCapital: '4404',
+      allocationMode: 'FIXED_PREMIUM',
+      capitalPercentage: '10',
+    });
+
+    await svc.recordTradeClosed({
+      tradingDate: date,
+      tradingDayId: 'td_live_18',
+      signalDirection: 'PE',
+      quantity: 16240,
+      entryPrice: new Decimal('615.49'),
+      exitPrice: new Decimal('303.71'),
+      exitTimestamp: new Date('2026-12-18T06:16:36Z'),
+      exitReason: 'INITIAL_STOP_LOSS',
+      finalStopLoss: new Decimal('320.40'),
+      isSimulated: false,
+      grossPnlOverride: new Decimal('-5063265.00'),
+      actualChargesTotal: new Decimal('52996.29'),
+    });
+
+    const detail = await svc.getDayDetail(date);
+    expect(detail?.summary.finalTradeStatus).toBe('LOSS');
+    expect(detail?.financialResults.grossPnl).toBe('-5063265.00');
+    expect(detail?.financialResults.totalCharges).toBe('52996.29');
+    expect(detail?.financialResults.netRealizedPnl).toBe('-5116261.29');
+    expect(detail?.financialResults.exchangeCharges).toBe('0.00');
+    expect(detail?.financialResults.taxes).toBe('0.00');
+  });
 });

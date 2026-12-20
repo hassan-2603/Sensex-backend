@@ -113,22 +113,62 @@ export class TradeCalendarService {
     }
     /**
      * Atomically finalizes TradeCalendar and DailyTradeRecord when a position fully closes.
+     * For LIVE trades, uses exact realized Gross P&L and Zebu MYNT charges (never local tax estimates).
      */
     async recordTradeClosed(params) {
-        const grossPnl = params.exitPrice.minus(params.entryPrice).mul(params.quantity);
-        const charges = estimateRoundTripDetailedCharges({
-            buyPrice: params.entryPrice,
-            sellPrice: params.exitPrice,
-            quantity: params.quantity,
-        });
-        const netPnl = grossPnl.minus(charges.totalCharges);
-        const tradeStatus = netPnl.gte(0) ? 'PROFIT' : 'LOSS';
+        const grossPnl = params.grossPnlOverride ?? params.exitPrice.minus(params.entryPrice).mul(params.quantity);
+        const useZebuActual = params.isSimulated === false || params.actualChargesTotal !== undefined;
+        const charges = useZebuActual
+            ? {
+                brokerage: (params.actualChargesTotal ?? new Decimal(0)).toDecimalPlaces(4),
+                exchangeCharges: new Decimal(0),
+                taxes: new Decimal(0),
+                otherCharges: new Decimal(0),
+                totalCharges: (params.actualChargesTotal ?? new Decimal(0)).toDecimalPlaces(4),
+            }
+            : estimateRoundTripDetailedCharges({
+                buyPrice: params.entryPrice,
+                sellPrice: params.exitPrice,
+                quantity: params.quantity,
+            });
+        const singleNetPnl = grossPnl.minus(charges.totalCharges);
         await prisma.$transaction(async (tx) => {
+            // Aggregate across ALL closed positions for this tradingDate (handles multi-strike 2, 3, 5, 7, 9, 11 legs accurately!)
+            const closedLegs = tx.positions?.findMany
+                ? await tx.positions.findMany({
+                    where: { tradingDate: params.tradingDate, isOpen: false },
+                })
+                : [];
+            let aggGrossPnl = grossPnl;
+            let aggTotalCharges = charges.totalCharges;
+            let aggNetPnl = singleNetPnl;
+            let aggFilledLots = 0;
+            let aggFilledQty = 0;
+            if (closedLegs.length > 0) {
+                aggGrossPnl = new Decimal(0);
+                aggTotalCharges = new Decimal(0);
+                aggNetPnl = new Decimal(0);
+                for (const leg of closedLegs) {
+                    if (leg.grossPnl !== null)
+                        aggGrossPnl = aggGrossPnl.plus(new Decimal(leg.grossPnl.toString()));
+                    if (leg.estimatedCharges !== null)
+                        aggTotalCharges = aggTotalCharges.plus(new Decimal(leg.estimatedCharges.toString()));
+                    if (leg.netPnl !== null)
+                        aggNetPnl = aggNetPnl.plus(new Decimal(leg.netPnl.toString()));
+                    aggFilledLots += leg.lots;
+                    aggFilledQty += leg.totalEntryQuantity;
+                }
+            }
+            const brokerageDisplay = useZebuActual ? aggTotalCharges : charges.brokerage;
+            const exchDisplay = useZebuActual ? new Decimal(0) : charges.exchangeCharges;
+            const taxesDisplay = useZebuActual ? new Decimal(0) : charges.taxes;
+            const otherDisplay = useZebuActual ? new Decimal(0) : charges.otherCharges;
+            const tradeStatus = aggNetPnl.gte(0) ? 'PROFIT' : 'LOSS';
             const capSnap = await tx.dailyCapitalSnapshot.findUnique({ where: { tradingDate: params.tradingDate } });
             const allocated = capSnap ? new Decimal(capSnap.allocatedCapital.toString()) : null;
             const starting = capSnap ? new Decimal(capSnap.startingCapital.toString()) : null;
-            const returnOnAllocatedPct = allocated && allocated.gt(0) ? netPnl.div(allocated).mul(100).toDecimalPlaces(4) : null;
-            const returnOnStartingPct = starting && starting.gt(0) ? netPnl.div(starting).mul(100).toDecimalPlaces(4) : null;
+            const returnOnAllocatedPct = allocated && allocated.gt(0) ? aggNetPnl.div(allocated).mul(100).toDecimalPlaces(4) : null;
+            const returnOnStartingPct = starting && starting.gt(0) ? aggNetPnl.div(starting).mul(100).toDecimalPlaces(4) : null;
             await tx.tradeCalendar.upsert({
                 where: { tradingDate: params.tradingDate },
                 create: {
@@ -137,14 +177,14 @@ export class TradeCalendarService {
                     strategyStatus: 'TRADE_CLOSED',
                     tradeStatus,
                     signalDirection: params.signalDirection,
-                    netPnl: netPnl.toFixed(4),
+                    netPnl: aggNetPnl.toFixed(4),
                     noTradeReason: null,
                 },
                 update: {
                     strategyStatus: 'TRADE_CLOSED',
                     tradeStatus,
                     signalDirection: params.signalDirection,
-                    netPnl: netPnl.toFixed(4),
+                    netPnl: aggNetPnl.toFixed(4),
                     noTradeReason: null,
                 },
             });
@@ -158,13 +198,14 @@ export class TradeCalendarService {
                     exitPremium: params.exitPrice.toFixed(4),
                     exitTimestamp: params.exitTimestamp,
                     finalStopLoss: params.finalStopLoss.toFixed(4),
-                    grossPnl: grossPnl.toFixed(4),
-                    brokerage: charges.brokerage.toFixed(4),
-                    exchangeCharges: charges.exchangeCharges.toFixed(4),
-                    taxes: charges.taxes.toFixed(4),
-                    otherCharges: charges.otherCharges.toFixed(4),
-                    totalCharges: charges.totalCharges.toFixed(4),
-                    netPnl: netPnl.toFixed(4),
+                    ...(aggFilledLots > 0 ? { filledLots: aggFilledLots, filledQuantity: aggFilledQty } : {}),
+                    grossPnl: aggGrossPnl.toFixed(4),
+                    brokerage: brokerageDisplay.toFixed(4),
+                    exchangeCharges: exchDisplay.toFixed(4),
+                    taxes: taxesDisplay.toFixed(4),
+                    otherCharges: otherDisplay.toFixed(4),
+                    totalCharges: aggTotalCharges.toFixed(4),
+                    netPnl: aggNetPnl.toFixed(4),
                     returnOnAllocatedPct: returnOnAllocatedPct ? returnOnAllocatedPct.toFixed(4) : null,
                     returnOnStartingPct: returnOnStartingPct ? returnOnStartingPct.toFixed(4) : null,
                     exitReason: params.exitReason,
@@ -173,13 +214,14 @@ export class TradeCalendarService {
                     exitPremium: params.exitPrice.toFixed(4),
                     exitTimestamp: params.exitTimestamp,
                     finalStopLoss: params.finalStopLoss.toFixed(4),
-                    grossPnl: grossPnl.toFixed(4),
-                    brokerage: charges.brokerage.toFixed(4),
-                    exchangeCharges: charges.exchangeCharges.toFixed(4),
-                    taxes: charges.taxes.toFixed(4),
-                    otherCharges: charges.otherCharges.toFixed(4),
-                    totalCharges: charges.totalCharges.toFixed(4),
-                    netPnl: netPnl.toFixed(4),
+                    ...(aggFilledLots > 0 ? { filledLots: aggFilledLots, filledQuantity: aggFilledQty } : {}),
+                    grossPnl: aggGrossPnl.toFixed(4),
+                    brokerage: brokerageDisplay.toFixed(4),
+                    exchangeCharges: exchDisplay.toFixed(4),
+                    taxes: taxesDisplay.toFixed(4),
+                    otherCharges: otherDisplay.toFixed(4),
+                    totalCharges: aggTotalCharges.toFixed(4),
+                    netPnl: aggNetPnl.toFixed(4),
                     returnOnAllocatedPct: returnOnAllocatedPct ? returnOnAllocatedPct.toFixed(4) : null,
                     returnOnStartingPct: returnOnStartingPct ? returnOnStartingPct.toFixed(4) : null,
                     exitReason: params.exitReason,
@@ -208,6 +250,32 @@ export class TradeCalendarService {
             netPnl: new Decimal(e.netPnl.toString()).toFixed(2),
             noTradeReason: e.noTradeReason,
         }));
+    }
+    /**
+     * Computes combined P&L across ALL dates recorded in TradeCalendar using exact Decimal math.
+     */
+    async getAllDatesSummary() {
+        const allEntries = await prisma.tradeCalendar.findMany();
+        let combinedNetPnl = new Decimal(0);
+        let profitableDays = 0;
+        let losingDays = 0;
+        let noTradeDays = 0;
+        for (const e of allEntries) {
+            combinedNetPnl = combinedNetPnl.plus(new Decimal(e.netPnl.toString()));
+            if (e.tradeStatus === 'PROFIT')
+                profitableDays += 1;
+            else if (e.tradeStatus === 'LOSS')
+                losingDays += 1;
+            else if (e.tradeStatus === 'NO_TRADE')
+                noTradeDays += 1;
+        }
+        return {
+            combinedNetPnl: combinedNetPnl.toFixed(2),
+            totalDays: allEntries.length,
+            profitableDays,
+            losingDays,
+            noTradeDays,
+        };
     }
     /**
      * Retrieves the complete detailed daily trading record for a clicked calendar date (YYYY-MM-DD).

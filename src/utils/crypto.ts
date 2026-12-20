@@ -117,3 +117,25 @@ export function generateTotpCode(base32Secret: string, timestampMs: number = Dat
 export function isValidSixDigitOtp(code: string): boolean {
   return /^\d{6}$/.test(code.trim());
 }
+
+/**
+ * Checks whether a value is a Base32 TOTP secret (and not a 6-digit OTP).
+ */
+export function isBase32TotpSecret(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || isValidSixDigitOtp(trimmed)) return false;
+  const cleaned = trimmed.toUpperCase().replace(/[\s=-]+/g, '');
+  if (!cleaned || !/^[A-Z2-7]+$/.test(cleaned)) return false;
+  return base32Decode(trimmed).length >= 10;
+}
+
+/**
+ * Resolves either a direct 6-digit OTP code or a Base32 TOTP secret into a 6-digit RFC 6238 TOTP.
+ */
+export function resolveTotp(totpOrSecret: string, timestampMs: number = Date.now()): string {
+  const trimmed = totpOrSecret.trim();
+  if (/^\d{6}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return generateTotpCode(trimmed, timestampMs);
+}

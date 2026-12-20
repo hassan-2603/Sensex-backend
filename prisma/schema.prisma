@@ -127,7 +127,7 @@ model BrokerCredentials {
   encryptedVendorCode String
   encryptedTotpSecret String?
   totpMode            String          @default("SECRET") // "SECRET" | "MANUAL_OTP"
-  imei                String          @default("sensex-platform-server-01")
+  imei                String          @default("abc1234")
   isActive            Boolean         @default(true)
   createdAt           DateTime        @default(now())
   updatedAt           DateTime        @updatedAt
@@ -146,9 +146,14 @@ model BrokerSessions {
   accountId              String
   brokerName             String            @default("ZEBU_MYNT")
   encryptedSessionToken  String
+  encryptedSessionBundle String?
   enabledExchanges       String[]
   availableProductTypes  String[]
   availableMargin        Decimal?          @db.Decimal(18, 4)
+  cash                   Decimal?          @db.Decimal(18, 4)
+  payin                  Decimal?          @db.Decimal(18, 4)
+  brkcollamt             Decimal?          @db.Decimal(18, 4)
+  marginused             Decimal?          @db.Decimal(18, 4)
   connectionStatus       String            @default("DISCONNECTED") // CONNECTED | DISCONNECTED | AUTHENTICATION_REQUIRED
   authenticatedAt        DateTime          @default(now())
   lastVerifiedAt         DateTime          @default(now())
@@ -678,4 +683,46 @@ model CapitalAllocationAudit {
   createdAt         DateTime                   @default(now())
 
   @@index([tradingDate, createdAt])
+}
+
+// ============================================================================
+// 23. MULTI-STRIKE CONFIGURATION (Persisted User Settings)
+// ============================================================================
+
+model MultiStrikeConfiguration {
+  id                String    @id @default(cuid())
+  strategyId        String    @unique @default("SENSEX_MOMENTUM_V1")
+  enabled           Boolean   @default(false)
+  strikeCount       Int       @default(1) // Allowed: 1, 2, 3, 5, 7, 9, 11
+  capitalPercentage Decimal   @default(30) @db.Decimal(8, 4)
+  isConfirmed       Boolean   @default(false)
+  confirmedAt       DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+}
+
+// ============================================================================
+// 24. MULTI-STRIKE EXECUTION AUDIT (Full Reproducible Per-Leg Calculation Log)
+// ============================================================================
+
+model MultiStrikeExecutionAudit {
+  id                       String     @id @default(cuid())
+  executionGroupId         String     @unique
+  tradingDate              String     // YYYY-MM-DD in Asia/Kolkata
+  signalId                 String?
+  direction                OptionType
+  accountBalanceUsed       Decimal    @db.Decimal(18, 4)
+  capitalPercentage        Decimal    @db.Decimal(8, 4)
+  totalAllocatedCapital    Decimal    @db.Decimal(18, 4)
+  strikeCount              Int
+  intendedCapitalPerOption Decimal    @db.Decimal(18, 4)
+  totalExecutableCapital   Decimal    @db.Decimal(18, 4)
+  totalActualDeployed      Decimal    @default(0) @db.Decimal(18, 4)
+  totalUnusedCapital       Decimal    @db.Decimal(18, 4)
+  status                   String     // VALIDATED | COMPLETE | PARTIAL_EXECUTION | BLOCKED | FAILED
+  failureReason            String?
+  legsJson                 Json
+  calculatedAt             DateTime   @default(now())
+
+  @@index([tradingDate, calculatedAt])
 }
