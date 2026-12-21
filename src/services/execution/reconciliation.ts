@@ -1,7 +1,7 @@
 import { TradingMode } from '@prisma/client';
 import { prisma } from '../../db/prisma.js';
 import { Decimal } from '../../utils/decimal.js';
-import { getIstDateString } from '../../utils/time.js';
+import { getIstDateString, isBeforeMarketOpen } from '../../utils/time.js';
 import { auditLogger } from '../audit/auditLogger.js';
 import { computeInitialStopLossState } from '../strategy/stopLossEngine.js';
 import { ZebuAccountService } from '../zebu/service.js';
@@ -416,10 +416,21 @@ export class ReconciliationService {
       };
     }
 
-    // Clear reconciliation freeze if healthy
+    // Clear reconciliation freeze if healthy (and reset stale RECONCILIATION_REQUIRED display status)
     await prisma.strategyState.updateMany({
       where: { strategyId: 'SENSEX_MOMENTUM_V1' },
       data: { reconciliationRequired: false, reconciliationMessage: null },
+    });
+    await prisma.strategyState.updateMany({
+      where: { strategyId: 'SENSEX_MOMENTUM_V1', status: 'RECONCILIATION_REQUIRED' },
+      data: {
+        status:
+          brokerSensexPositions.length > 0
+            ? 'INITIAL_SL_ACTIVE'
+            : isBeforeMarketOpen(new Date())
+              ? 'WAITING_FOR_MARKET_OPEN'
+              : 'WAITING_FOR_SIGNAL',
+      },
     });
 
     // When all today's LIVE legs are flat, sync final realized P&L and Zebu Limits.brokerage
