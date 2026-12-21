@@ -506,14 +506,6 @@ export class ReconciliationService {
       });
       if (closedLegs.length === 0) return;
 
-      const limits = await this.brokerClient.getLimits(clientId, accountId, sessionToken);
-      const rawBrk = limits && limits.stat === 'Ok' ? (limits.brokerage ?? limits.brkage_d_m) : undefined;
-      const zebuDayCharges =
-        rawBrk !== undefined && Number.isFinite(Number(rawBrk))
-          ? new Decimal(rawBrk).toDecimalPlaces(4)
-          : null;
-
-      let dbTotalCharges = new Decimal(0);
       const legUpdates: Array<{
         id: string;
         entryPrice: Decimal;
@@ -553,31 +545,14 @@ export class ReconciliationService {
           }
         }
 
-        const legCharges = new Decimal(leg.estimatedCharges?.toString() ?? '0').toDecimalPlaces(4);
-        dbTotalCharges = dbTotalCharges.plus(legCharges);
+        // Brokerage/charges excluded from website P&L
         legUpdates.push({
           id: leg.id,
           entryPrice,
           exitPrice,
           grossPnl,
-          charges: legCharges,
+          charges: new Decimal(0),
         });
-      }
-
-      // Reconcile total day charges against Zebu Limits.brokerage if it changed (adjust last leg or re-apportion cleanly)
-      if (zebuDayCharges !== null && zebuDayCharges.minus(dbTotalCharges).abs().gte('0.01')) {
-        const priorChargesSum = legUpdates
-          .slice(0, -1)
-          .reduce((acc, l) => acc.plus(l.charges), new Decimal(0));
-        if (zebuDayCharges.gte(priorChargesSum)) {
-          legUpdates[legUpdates.length - 1].charges = zebuDayCharges.minus(priorChargesSum).toDecimalPlaces(4);
-        } else {
-          // Rare downward adjustment: assign full Zebu total to last leg and zero earlier ones so sum is exact
-          for (let i = 0; i < legUpdates.length - 1; i++) {
-            legUpdates[i].charges = new Decimal(0);
-          }
-          legUpdates[legUpdates.length - 1].charges = zebuDayCharges;
-        }
       }
 
       let anyChanged = false;
@@ -668,7 +643,7 @@ export class ReconciliationService {
       await auditLogger.log(
         'SUCCESS',
         'RECONCILIATION',
-        `Synced final day P&L & charges directly from Zebu MYNT: Gross=₹${aggGross.toFixed(2)}, Zebu Charges=₹${aggCharges.toFixed(2)}, Net=₹${aggNet.toFixed(2)}`,
+        `Synced final day P&L directly from Zebu MYNT: Realized P&L=₹${aggNet.toFixed(2)}`,
         { totalLegs: closedLegs.length },
         tradingDate
       );

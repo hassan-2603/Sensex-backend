@@ -1858,14 +1858,7 @@ export class SensexStrategyEngine extends EventEmitter {
         let entryPrice = new Decimal(pos.averageEntryPrice.toString());
         let exitPrice = res.averageFillPrice;
         let grossPnl = exitPrice.minus(entryPrice).mul(res.filledQuantity);
-        let charges =
-          pos.tradingMode === 'PAPER'
-            ? estimateOptionsCharges({
-                buyPrice: entryPrice,
-                sellPrice: exitPrice,
-                quantity: res.filledQuantity,
-              })
-            : new Decimal(0);
+        let charges = new Decimal(0);
 
         if (remainingQty === 0) {
           if (pos.tradingMode !== 'PAPER') {
@@ -1882,7 +1875,7 @@ export class SensexStrategyEngine extends EventEmitter {
             entryPrice = zebuFinancials.entryPrice;
             exitPrice = zebuFinancials.exitPrice;
             grossPnl = zebuFinancials.grossPnl;
-            charges = zebuFinancials.charges;
+            charges = new Decimal(0);
           }
 
           const netPnl = grossPnl.minus(charges);
@@ -1994,7 +1987,7 @@ export class SensexStrategyEngine extends EventEmitter {
           await auditLogger.log(
             'SUCCESS',
             'EXIT',
-            `Position closed (${reason}): ${pos.tradingSymbol} qty=${res.filledQuantity} (${exitSlices.length} slice(s)) @ ₹${exitPrice.toFixed(2)} | Gross=₹${grossPnl.toFixed(2)}, Charges=₹${charges.toFixed(2)}, Net=₹${netPnl.toFixed(2)}`,
+            `Position closed (${reason}): ${pos.tradingSymbol} qty=${res.filledQuantity} (${exitSlices.length} slice(s)) @ ₹${exitPrice.toFixed(2)} | Realized P&L=₹${netPnl.toFixed(2)}`,
             { positionId: pos.id, slices: exitSlices.length },
             today
           );

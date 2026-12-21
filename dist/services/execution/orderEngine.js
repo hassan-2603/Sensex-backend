@@ -875,14 +875,11 @@ export class OrderExecutionEngine {
         let entryPrice = params.fallbackEntryPrice;
         let exitPrice = params.fallbackExitPrice;
         let grossPnl = fallbackGross;
-        let legCharges = new Decimal(0);
-        let zebuTotalDayCharges = null;
+        const legCharges = new Decimal(0);
+        const zebuTotalDayCharges = null;
         let verifiedFromBroker = false;
         try {
-            const [posBook, limits] = await Promise.all([
-                this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken),
-                this.brokerClient.getLimits(session.clientId, session.accountId, session.sessionToken),
-            ]);
+            const posBook = await this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken);
             const bp = posBook.find((p) => p.exch === params.exchange && p.tsym === params.tradingSymbol);
             if (bp) {
                 const buyQty = Number(bp.daybuyqty ?? 0);
@@ -901,7 +898,7 @@ export class OrderExecutionEngine {
                 else if (bp.daysellavgprc && Number(bp.daysellavgprc) > 0) {
                     exitPrice = new Decimal(bp.daysellavgprc);
                 }
-                // When broker position is flat (netqty === 0), Zebu's rpnl IS exact realized gross P&L (totsellamt - totbuyamt)
+                // When broker position is flat (netqty === 0), Zebu's rpnl IS exact realized P&L (totsellamt - totbuyamt)
                 if (Number(bp.netqty ?? 0) === 0 && bp.rpnl !== undefined && Number.isFinite(Number(bp.rpnl))) {
                     grossPnl = new Decimal(bp.rpnl);
                     verifiedFromBroker = true;
@@ -910,38 +907,9 @@ export class OrderExecutionEngine {
                     grossPnl = exitPrice.minus(entryPrice).mul(params.quantity);
                 }
             }
-            if (limits && limits.stat === 'Ok') {
-                const rawBrk = limits.brokerage ?? limits.brkage_d_m;
-                if (rawBrk !== undefined && Number.isFinite(Number(rawBrk))) {
-                    zebuTotalDayCharges = new Decimal(rawBrk).toDecimalPlaces(4);
-                    verifiedFromBroker = true;
-                    // Sum charges already recorded on earlier closed LIVE legs today so all closed legs sum to exact Zebu day total
-                    let alreadyRecorded = new Decimal(0);
-                    try {
-                        const earlierClosed = await prisma.positions.findMany({
-                            where: {
-                                tradingDate: params.tradingDate,
-                                isOpen: false,
-                                isSimulated: false,
-                                id: { not: params.positionId },
-                            },
-                            select: { estimatedCharges: true },
-                        });
-                        for (const row of earlierClosed) {
-                            if (row.estimatedCharges !== null) {
-                                alreadyRecorded = alreadyRecorded.plus(new Decimal(row.estimatedCharges.toString()));
-                            }
-                        }
-                    }
-                    catch {
-                        // Non-fatal in mock DB unit tests without Prisma connection
-                    }
-                    legCharges = Decimal.max(0, zebuTotalDayCharges.minus(alreadyRecorded)).toDecimalPlaces(4);
-                }
-            }
         }
         catch (err) {
-            await auditLogger.log('WARNING', 'EXIT', `Could not fetch Zebu PositionBook/Limits financial actuals for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId }, params.tradingDate);
+            await auditLogger.log('WARNING', 'EXIT', `Could not fetch Zebu PositionBook realized P&L for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId }, params.tradingDate);
         }
         return {
             source: verifiedFromBroker ? 'ZEBU_LIVE' : 'LOCAL_FALLBACK',

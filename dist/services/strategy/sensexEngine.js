@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events';
 import { env } from '../../config/env.js';
 import { prisma } from '../../db/prisma.js';
-import { Decimal, estimateOptionsCharges, roundToTickSize } from '../../utils/decimal.js';
+import { Decimal, roundToTickSize } from '../../utils/decimal.js';
 import { formatIstIso, getIstDateString, getIstParts, isAfterSignalWindow, isAtOrAfterFinalExitTime, isBeforeMarketOpen, isExchangeTradingDay, isWeekendIst, MARKET_OPEN_MIN, systemClock, } from '../../utils/time.js';
 import { auditLogger } from '../audit/auditLogger.js';
 import { ExecutionLock } from '../execution/executionLock.js';
@@ -1480,13 +1480,7 @@ export class SensexStrategyEngine extends EventEmitter {
                 let entryPrice = new Decimal(pos.averageEntryPrice.toString());
                 let exitPrice = res.averageFillPrice;
                 let grossPnl = exitPrice.minus(entryPrice).mul(res.filledQuantity);
-                let charges = pos.tradingMode === 'PAPER'
-                    ? estimateOptionsCharges({
-                        buyPrice: entryPrice,
-                        sellPrice: exitPrice,
-                        quantity: res.filledQuantity,
-                    })
-                    : new Decimal(0);
+                let charges = new Decimal(0);
                 if (remainingQty === 0) {
                     if (pos.tradingMode !== 'PAPER') {
                         const zebuFinancials = await this.orderEngine.fetchBrokerRealizedLegFinancials({
@@ -1502,7 +1496,7 @@ export class SensexStrategyEngine extends EventEmitter {
                         entryPrice = zebuFinancials.entryPrice;
                         exitPrice = zebuFinancials.exitPrice;
                         grossPnl = zebuFinancials.grossPnl;
-                        charges = zebuFinancials.charges;
+                        charges = new Decimal(0);
                     }
                     const netPnl = grossPnl.minus(charges);
                     this.exitRetryCount = 0;
@@ -1606,7 +1600,7 @@ export class SensexStrategyEngine extends EventEmitter {
                         grossPnlOverride: grossPnl,
                         actualChargesTotal: charges,
                     });
-                    await auditLogger.log('SUCCESS', 'EXIT', `Position closed (${reason}): ${pos.tradingSymbol} qty=${res.filledQuantity} (${exitSlices.length} slice(s)) @ ₹${exitPrice.toFixed(2)} | Gross=₹${grossPnl.toFixed(2)}, Charges=₹${charges.toFixed(2)}, Net=₹${netPnl.toFixed(2)}`, { positionId: pos.id, slices: exitSlices.length }, today);
+                    await auditLogger.log('SUCCESS', 'EXIT', `Position closed (${reason}): ${pos.tradingSymbol} qty=${res.filledQuantity} (${exitSlices.length} slice(s)) @ ₹${exitPrice.toFixed(2)} | Realized P&L=₹${netPnl.toFixed(2)}`, { positionId: pos.id, slices: exitSlices.length }, today);
                     await this.emitStateSnapshot();
                     return true;
                 }

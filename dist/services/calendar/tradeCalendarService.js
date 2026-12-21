@@ -1,7 +1,6 @@
 import { prisma } from '../../db/prisma.js';
 import { Decimal } from '../../utils/decimal.js';
 import { getIstDateString } from '../../utils/time.js';
-import { estimateRoundTripDetailedCharges } from '../capital/capitalAllocationEngine.js';
 /**
  * Authoritative PostgreSQL Trade Calendar & Daily Trade Record Service.
  * Retains immutable historical daily records across restarts, logouts, and future config changes.
@@ -117,21 +116,14 @@ export class TradeCalendarService {
      */
     async recordTradeClosed(params) {
         const grossPnl = params.grossPnlOverride ?? params.exitPrice.minus(params.entryPrice).mul(params.quantity);
-        const useZebuActual = params.isSimulated === false || params.actualChargesTotal !== undefined;
-        const charges = useZebuActual
-            ? {
-                brokerage: (params.actualChargesTotal ?? new Decimal(0)).toDecimalPlaces(4),
-                exchangeCharges: new Decimal(0),
-                taxes: new Decimal(0),
-                otherCharges: new Decimal(0),
-                totalCharges: (params.actualChargesTotal ?? new Decimal(0)).toDecimalPlaces(4),
-            }
-            : estimateRoundTripDetailedCharges({
-                buyPrice: params.entryPrice,
-                sellPrice: params.exitPrice,
-                quantity: params.quantity,
-            });
-        const singleNetPnl = grossPnl.minus(charges.totalCharges);
+        const charges = {
+            brokerage: new Decimal(0),
+            exchangeCharges: new Decimal(0),
+            taxes: new Decimal(0),
+            otherCharges: new Decimal(0),
+            totalCharges: new Decimal(0),
+        };
+        const singleNetPnl = grossPnl;
         await prisma.$transaction(async (tx) => {
             // Aggregate across ALL closed positions for this tradingDate (handles multi-strike 2, 3, 5, 7, 9, 11 legs accurately!)
             const closedLegs = tx.positions?.findMany
@@ -140,29 +132,26 @@ export class TradeCalendarService {
                 })
                 : [];
             let aggGrossPnl = grossPnl;
-            let aggTotalCharges = charges.totalCharges;
+            const aggTotalCharges = new Decimal(0);
             let aggNetPnl = singleNetPnl;
             let aggFilledLots = 0;
             let aggFilledQty = 0;
             if (closedLegs.length > 0) {
                 aggGrossPnl = new Decimal(0);
-                aggTotalCharges = new Decimal(0);
                 aggNetPnl = new Decimal(0);
                 for (const leg of closedLegs) {
                     if (leg.grossPnl !== null)
                         aggGrossPnl = aggGrossPnl.plus(new Decimal(leg.grossPnl.toString()));
-                    if (leg.estimatedCharges !== null)
-                        aggTotalCharges = aggTotalCharges.plus(new Decimal(leg.estimatedCharges.toString()));
                     if (leg.netPnl !== null)
                         aggNetPnl = aggNetPnl.plus(new Decimal(leg.netPnl.toString()));
                     aggFilledLots += leg.lots;
                     aggFilledQty += leg.totalEntryQuantity;
                 }
             }
-            const brokerageDisplay = useZebuActual ? aggTotalCharges : charges.brokerage;
-            const exchDisplay = useZebuActual ? new Decimal(0) : charges.exchangeCharges;
-            const taxesDisplay = useZebuActual ? new Decimal(0) : charges.taxes;
-            const otherDisplay = useZebuActual ? new Decimal(0) : charges.otherCharges;
+            const brokerageDisplay = new Decimal(0);
+            const exchDisplay = new Decimal(0);
+            const taxesDisplay = new Decimal(0);
+            const otherDisplay = new Decimal(0);
             const tradeStatus = aggNetPnl.gte(0) ? 'PROFIT' : 'LOSS';
             const capSnap = await tx.dailyCapitalSnapshot.findUnique({ where: { tradingDate: params.tradingDate } });
             const allocated = capSnap ? new Decimal(capSnap.allocatedCapital.toString()) : null;

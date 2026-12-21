@@ -135,10 +135,10 @@ describe('Trade Calendar & Historical Daily Record Tests', () => {
     detail = await svc.getDayDetail(date);
     expect(detail?.summary.finalTradeStatus).toBe('PROFIT');
     expect(detail?.financialResults.grossPnl).toBe('15000.00');
-    expect(Number(detail?.financialResults.totalCharges)).toBeGreaterThan(0);
-    expect(Number(detail?.financialResults.netRealizedPnl)).toBeLessThan(15000);
-    expect(Number(detail?.financialResults.returnOnAllocatedPct)).toBeGreaterThan(14);
-    expect(Number(detail?.financialResults.returnOnStartingPct)).toBeGreaterThan(2.8);
+    expect(detail?.financialResults.totalCharges).toBe('0.00');
+    expect(detail?.financialResults.netRealizedPnl).toBe('15000.00');
+    expect(Number(detail?.financialResults.returnOnAllocatedPct)).toBeCloseTo(15, 2);
+    expect(Number(detail?.financialResults.returnOnStartingPct)).toBeCloseTo(3, 2);
   });
 
   it('records losing day, no-signal day, insufficient-capital day, and rejected-order day distinctly', async () => {
@@ -237,8 +237,8 @@ describe('Trade Calendar & Historical Daily Record Tests', () => {
     const detail = await svc.getDayDetail(date);
     expect(detail?.summary.finalTradeStatus).toBe('LOSS');
     expect(detail?.financialResults.grossPnl).toBe('-5063265.00');
-    expect(detail?.financialResults.totalCharges).toBe('52996.29');
-    expect(detail?.financialResults.netRealizedPnl).toBe('-5116261.29');
+    expect(detail?.financialResults.totalCharges).toBe('0.00');
+    expect(detail?.financialResults.netRealizedPnl).toBe('-5063265.00');
     expect(detail?.financialResults.exchangeCharges).toBe('0.00');
     expect(detail?.financialResults.taxes).toBe('0.00');
   });

@@ -342,7 +342,7 @@ describe('Strict < 10 Orders/Sec Rate Limiter & Zebu MYNT Resting SL Sync', () =
 
     expect(res.source).toBe('ZEBU_LIVE');
     expect(res.grossPnl.toFixed(2)).toBe('-2530506.00');
-    expect(res.charges.toFixed(2)).toBe('52996.29');
+    expect(res.charges.toFixed(2)).toBe('0.00');
     expect(res.exitPrice.toFixed(4)).toBe('316.3262');
   });
 });
