@@ -1294,4 +1294,27 @@ export class OrderExecutionEngine {
       zebuTotalDayCharges,
     };
   }
+
+  /**
+   * Queries live Zebu PositionBook netqty for a specific contract after exit slices.
+   * Returns null in PAPER mode or if Zebu PositionBook is temporarily unavailable.
+   */
+  async getLiveBrokerNetQty(
+    tradingMode: TradingMode,
+    exchange: string,
+    tradingSymbol: string
+  ): Promise<number | null> {
+    if (tradingMode === 'PAPER') return null;
+    const session = this.zebuAccount.getActiveSession();
+    if (!session) return null;
+    try {
+      const posBook = await this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken);
+      const bp = posBook.find((p) => p.exch === exchange && p.tsym === tradingSymbol);
+      if (!bp) return 0;
+      const nq = Number(bp.netqty ?? 0);
+      return Number.isFinite(nq) ? Math.max(0, nq) : null;
+    } catch {
+      return null;
+    }
+  }
 }

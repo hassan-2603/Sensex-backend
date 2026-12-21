@@ -91,14 +91,14 @@ export class ReconciliationService {
         const brokerPendingOrders = orderBook.filter((o) => o.exch === 'BFO' &&
             o.tsym.toUpperCase().startsWith('SENSEX') &&
             ['OPEN', 'PENDING', 'TRIGGER_PENDING'].includes(o.status.toUpperCase()));
-        // Fetch local LIVE open positions for today
-        const localLivePositions = await prisma.positions.findMany({
+        // Fetch local LIVE open positions for today (and recently closed ones to avoid creating duplicates mid-exit)
+        const allTodayLivePositions = await prisma.positions.findMany({
             where: {
                 tradingDate,
-                isOpen: true,
                 isSimulated: false,
             },
         });
+        const localLivePositions = allTodayLivePositions.filter((p) => p.isOpen);
         // Reconcile pending local orders against broker OrderBook & TradeBook
         const localPendingOrders = await prisma.orders.findMany({
             where: {
@@ -144,6 +144,9 @@ export class ReconciliationService {
             if (brokerNetQty <= 0)
                 continue;
             const localMatch = localLivePositions.find((lp) => lp.tradingSymbol === bp.tsym);
+            const closedMatch = !localMatch
+                ? allTodayLivePositions.find((lp) => !lp.isOpen && lp.tradingSymbol === bp.tsym)
+                : undefined;
             if (localMatch && localMatch.openQuantity >= brokerNetQty)
                 continue;
             const strategyEntryOrders = await prisma.orders.findMany({
@@ -193,6 +196,29 @@ export class ReconciliationService {
                         lots,
                         openQuantity: brokerNetQty,
                         totalEntryQuantity: Math.max(localMatch.totalEntryQuantity, brokerNetQty),
+                        averageEntryPrice: slState.entryPrice.toFixed(4),
+                        initialStopLoss: slState.initialStopLoss.toFixed(4),
+                        activeStopLoss: nextActiveSl.toFixed(4),
+                        breakevenTriggerPrice: slState.breakevenTriggerPrice.toFixed(4),
+                        ...(bp.lp && Number(bp.lp) > 0 ? { lastOptionLtp: new Decimal(bp.lp).toFixed(4) } : {}),
+                    },
+                });
+            }
+            else if (closedMatch) {
+                // Never insert a second duplicate Positions row for the same contract on the same day
+                const existingActiveSl = new Decimal(closedMatch.activeStopLoss.toString());
+                const nextActiveSl = closedMatch.breakevenActivated
+                    ? Decimal.max(existingActiveSl, slState.entryPrice)
+                    : slState.initialStopLoss;
+                syncedPos = await prisma.positions.update({
+                    where: { id: closedMatch.id },
+                    data: {
+                        isOpen: true,
+                        closedAt: null,
+                        exitReason: null,
+                        lots,
+                        openQuantity: brokerNetQty,
+                        totalEntryQuantity: Math.max(closedMatch.totalEntryQuantity, brokerNetQty),
                         averageEntryPrice: slState.entryPrice.toFixed(4),
                         initialStopLoss: slState.initialStopLoss.toFixed(4),
                         activeStopLoss: nextActiveSl.toFixed(4),
@@ -364,6 +390,7 @@ export class ReconciliationService {
                 : null;
             let dbTotalCharges = new Decimal(0);
             const legUpdates = [];
+            const seenContractKeys = new Set();
             for (const leg of closedLegs) {
                 const bp = positionBook.find((p) => p.exch === leg.exchange &&
                     p.tsym === leg.tradingSymbol &&
@@ -373,6 +400,9 @@ export class ReconciliationService {
                 let entryPrice = new Decimal(leg.averageEntryPrice.toString());
                 let exitPrice = new Decimal(leg.averageExitPrice?.toString() ?? leg.averageEntryPrice.toString());
                 let grossPnl = new Decimal(leg.grossPnl?.toString() ?? '0');
+                const contractKey = `${leg.exchange}:${leg.tradingSymbol}`;
+                const alreadyAttributed = seenContractKeys.has(contractKey);
+                seenContractKeys.add(contractKey);
                 if (bp) {
                     if (Number(bp.daybuyqty ?? 0) > 0 && Number(bp.daybuyamt ?? 0) > 0) {
                         entryPrice = new Decimal(bp.daybuyamt).div(bp.daybuyqty);
@@ -381,7 +411,7 @@ export class ReconciliationService {
                         exitPrice = new Decimal(bp.daysellamt).div(bp.daysellqty);
                     }
                     if (bp.rpnl !== undefined && Number.isFinite(Number(bp.rpnl))) {
-                        grossPnl = new Decimal(bp.rpnl).toDecimalPlaces(4);
+                        grossPnl = alreadyAttributed ? new Decimal(0) : new Decimal(bp.rpnl).toDecimalPlaces(4);
                     }
                 }
                 const legCharges = new Decimal(leg.estimatedCharges?.toString() ?? '0').toDecimalPlaces(4);

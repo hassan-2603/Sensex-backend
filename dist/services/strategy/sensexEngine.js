@@ -1471,7 +1471,12 @@ export class SensexStrategyEngine extends EventEmitter {
                     await this.updateStatus(pos.breakevenActivated ? 'BREAKEVEN_ACTIVE' : 'INITIAL_SL_ACTIVE');
                     return false;
                 }
-                const remainingQty = Math.max(0, pos.openQuantity - res.filledQuantity);
+                const liveNetAfterExit = pos.tradingMode !== 'PAPER'
+                    ? (await this.orderEngine.getLiveBrokerNetQty?.(pos.tradingMode, pos.exchange, pos.tradingSymbol)) ?? null
+                    : null;
+                const remainingQty = liveNetAfterExit !== null
+                    ? liveNetAfterExit
+                    : Math.max(0, pos.openQuantity - res.filledQuantity);
                 let entryPrice = new Decimal(pos.averageEntryPrice.toString());
                 let exitPrice = res.averageFillPrice;
                 let grossPnl = exitPrice.minus(entryPrice).mul(res.filledQuantity);
