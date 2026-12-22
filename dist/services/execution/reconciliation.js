@@ -5,9 +5,10 @@ import { auditLogger } from '../audit/auditLogger.js';
 import { computeInitialStopLossState } from '../strategy/stopLossEngine.js';
 import { ZebuApiError } from '../zebu/types.js';
 /**
- * Broker Position & Order Reconciliation Service (Startup + Periodic).
- * Broker's verified OrderBook, TradeBook, and PositionBook are the ultimate source of truth.
- * If an unresolved mismatch exists, freezes new entries and raises a CRITICAL risk event.
+ * Authoritative Startup & Periodic Reconciliation Service:
+ * Reconciles every active/configured Zebu account (Accounts 1..4) in parallel, comparing
+ * each account's own OrderBook, TradeBook, and PositionBook against its own local DB state.
+ * Failures or disconnects in one account never overwrite or halt healthy connected accounts.
  */
 export class ReconciliationService {
     brokerClient;
@@ -24,47 +25,58 @@ export class ReconciliationService {
     setOnPositionClosedByBrokerSl(cb) {
         this.onPositionClosedByBrokerSl = cb;
     }
-    async reconcile(tradingDate = getIstDateString()) {
-        const mismatches = [];
+    getSlotContext(accountSlot) {
+        if ('getAccount' in this.zebuAccount) {
+            const account = this.zebuAccount.getAccount(accountSlot);
+            const client = account.getClient();
+            const session = account.getActiveSession();
+            if (session)
+                client.setAuthMode?.(session.authMode);
+            return { slot: account.accountSlot, account, client, session };
+        }
         const session = this.zebuAccount.getActiveSession();
-        // Check if running in PAPER mode with no live session
+        if (session)
+            this.brokerClient.setAuthMode?.(session.authMode);
+        return { slot: 1, account: this.zebuAccount, client: this.brokerClient, session };
+    }
+    async reconcile(tradingDate = getIstDateString()) {
         const config = await prisma.strategyConfigurations.findUnique({
             where: { strategyId: 'SENSEX_MOMENTUM_V1' },
         });
-        if (!session) {
-            if (config && config.tradingMode !== 'PAPER') {
-                mismatches.push('Live trading mode is enabled but Zebu session is not authenticated.');
-                await this.flagReconciliationRequired(mismatches.join(' '), tradingDate);
+        const isMultiManager = 'getAllAccounts' in this.zebuAccount;
+        if (!isMultiManager) {
+            const slotRes = await this.reconcileAccountSlot(1, tradingDate, config?.tradingMode ?? 'LIVE_AUTO');
+            if (slotRes.mismatches.length > 0) {
+                await this.flagReconciliationRequired(slotRes.mismatches.join(' | '), tradingDate);
                 return {
                     healthy: false,
-                    mismatches,
-                    pendingOrdersCount: 0,
-                    openBrokerPositionsCount: 0,
-                    restoredPositionId: null,
+                    mismatches: slotRes.mismatches,
+                    pendingOrdersCount: slotRes.pendingOrdersCount,
+                    openBrokerPositionsCount: slotRes.openBrokerPositionsCount,
+                    restoredPositionId: slotRes.restoredPositionId,
                     checkedAt: new Date().toISOString(),
                 };
             }
+            await this.clearGlobalReconciliationIfHealthy(slotRes.openBrokerPositionsCount);
             return {
                 healthy: true,
                 mismatches: [],
-                pendingOrdersCount: 0,
-                openBrokerPositionsCount: 0,
-                restoredPositionId: null,
+                pendingOrdersCount: slotRes.pendingOrdersCount,
+                openBrokerPositionsCount: slotRes.openBrokerPositionsCount,
+                restoredPositionId: slotRes.restoredPositionId,
                 checkedAt: new Date().toISOString(),
             };
         }
-        let orderBook, tradeBook, positionBook;
-        try {
-            [orderBook, tradeBook, positionBook] = await Promise.all([
-                this.brokerClient.getOrderBook(session.clientId, session.sessionToken),
-                this.brokerClient.getTradeBook(session.clientId, session.accountId, session.sessionToken),
-                this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken),
-            ]);
-        }
-        catch (err) {
-            if (err instanceof ZebuApiError && err.code === 'AUTH_EXPIRED') {
-                await this.zebuAccount.markAuthenticationRequired(session.sessionId);
-                const msg = 'Zebu session expired during reconciliation; please re-authenticate.';
+        // Multi-account: reconcile all slots that have a live session OR live DB open positions/pending orders
+        const allAccounts = this.zebuAccount.getAllAccounts();
+        const openPositions = await prisma.positions.findMany({
+            where: { tradingDate, isOpen: true, isSimulated: false },
+        });
+        const openSlots = new Set(openPositions.map((p) => p.accountSlot));
+        const activeAccounts = allAccounts.filter((acc) => acc.getActiveSession() !== null || openSlots.has(acc.accountSlot));
+        if (activeAccounts.length === 0) {
+            if (config && config.tradingMode !== 'PAPER') {
+                const msg = 'Live trading mode is enabled but no Zebu account is authenticated.';
                 await this.flagReconciliationRequired(msg, tradingDate);
                 return {
                     healthy: false,
@@ -75,8 +87,6 @@ export class ReconciliationService {
                     checkedAt: new Date().toISOString(),
                 };
             }
-            const msg = err instanceof Error ? err.message : String(err);
-            await auditLogger.log('WARNING', 'RECONCILIATION', `Transient Zebu error during periodic reconciliation (kept session alive): ${msg}`, undefined, tradingDate);
             return {
                 healthy: true,
                 mismatches: [],
@@ -86,27 +96,99 @@ export class ReconciliationService {
                 checkedAt: new Date().toISOString(),
             };
         }
-        // Filter broker records relevant to BFO SENSEX options
+        const results = await Promise.all(activeAccounts.map((acc) => this.reconcileAccountSlot(acc.accountSlot, tradingDate, config?.tradingMode ?? 'LIVE_AUTO')));
+        const allMismatches = results.flatMap((r) => r.mismatches);
+        const totalPending = results.reduce((s, r) => s + r.pendingOrdersCount, 0);
+        const totalOpenBrokerPos = results.reduce((s, r) => s + r.openBrokerPositionsCount, 0);
+        const restoredId = results.find((r) => r.restoredPositionId)?.restoredPositionId ?? null;
+        if (allMismatches.length > 0) {
+            await this.flagReconciliationRequired(allMismatches.join(' | '), tradingDate);
+            return {
+                healthy: false,
+                mismatches: allMismatches,
+                pendingOrdersCount: totalPending,
+                openBrokerPositionsCount: totalOpenBrokerPos,
+                restoredPositionId: restoredId,
+                checkedAt: new Date().toISOString(),
+            };
+        }
+        await this.clearGlobalReconciliationIfHealthy(totalOpenBrokerPos);
+        return {
+            healthy: true,
+            mismatches: [],
+            pendingOrdersCount: totalPending,
+            openBrokerPositionsCount: totalOpenBrokerPos,
+            restoredPositionId: restoredId,
+            checkedAt: new Date().toISOString(),
+        };
+    }
+    async clearGlobalReconciliationIfHealthy(totalOpenBrokerPositions) {
+        await prisma.strategyState.updateMany({
+            where: { strategyId: 'SENSEX_MOMENTUM_V1' },
+            data: { reconciliationRequired: false, reconciliationMessage: null },
+        });
+        await prisma.strategyState.updateMany({
+            where: { strategyId: 'SENSEX_MOMENTUM_V1', status: 'RECONCILIATION_REQUIRED' },
+            data: {
+                status: totalOpenBrokerPositions > 0
+                    ? 'INITIAL_SL_ACTIVE'
+                    : isBeforeMarketOpen(new Date())
+                        ? 'WAITING_FOR_MARKET_OPEN'
+                        : 'WAITING_FOR_SIGNAL',
+            },
+        });
+    }
+    async reconcileAccountSlot(accountSlot, tradingDate, tradingMode) {
+        const mismatches = [];
+        const { account, client, session } = this.getSlotContext(accountSlot);
+        if (!session) {
+            if (tradingMode !== 'PAPER') {
+                mismatches.push(`[ACC ${accountSlot}] Live trading mode is enabled but Zebu session is not authenticated.`);
+            }
+            return { mismatches, pendingOrdersCount: 0, openBrokerPositionsCount: 0, restoredPositionId: null };
+        }
+        let orderBook, tradeBook, positionBook;
+        try {
+            [orderBook, tradeBook, positionBook] = await Promise.all([
+                client.getOrderBook(session.clientId, session.sessionToken),
+                client.getTradeBook(session.clientId, session.accountId, session.sessionToken),
+                client.getPositionBook(session.clientId, session.accountId, session.sessionToken),
+            ]);
+        }
+        catch (err) {
+            if (err instanceof ZebuApiError && err.code === 'AUTH_EXPIRED') {
+                await account.markAuthenticationRequired(session.sessionId);
+                return {
+                    mismatches: [`[ACC ${accountSlot}] Zebu session expired during reconciliation; please re-authenticate.`],
+                    pendingOrdersCount: 0,
+                    openBrokerPositionsCount: 0,
+                    restoredPositionId: null,
+                };
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            await auditLogger.log('WARNING', 'RECONCILIATION', `[ACC ${accountSlot}] Transient Zebu error during periodic reconciliation (kept session alive): ${msg}`, { accountSlot }, tradingDate);
+            return { mismatches: [], pendingOrdersCount: 0, openBrokerPositionsCount: 0, restoredPositionId: null };
+        }
         const brokerSensexPositions = positionBook.filter((p) => p.exch === 'BFO' && p.tsym.toUpperCase().startsWith('SENSEX') && Number(p.netqty) !== 0);
         const brokerPendingOrders = orderBook.filter((o) => o.exch === 'BFO' &&
             o.tsym.toUpperCase().startsWith('SENSEX') &&
             ['OPEN', 'PENDING', 'TRIGGER_PENDING'].includes(o.status.toUpperCase()));
-        // Fetch local LIVE open positions for today (and recently closed ones to avoid creating duplicates mid-exit)
-        const allTodayLivePositions = await prisma.positions.findMany({
+        // Fetch local LIVE positions strictly for this accountSlot
+        const allTodayLivePositions = (await prisma.positions.findMany({
             where: {
                 tradingDate,
                 isSimulated: false,
             },
-        });
+        })).filter((p) => (p.accountSlot ?? 1) === accountSlot);
         const localLivePositions = allTodayLivePositions.filter((p) => p.isOpen);
-        // Reconcile pending local orders against broker OrderBook & TradeBook
-        const localPendingOrders = await prisma.orders.findMany({
+        // Reconcile pending local orders strictly for this accountSlot
+        const localPendingOrders = (await prisma.orders.findMany({
             where: {
                 tradingDate,
                 isSimulated: false,
                 status: { in: ['PENDING', 'OPEN', 'PARTIALLY_FILLED', 'TIMEOUT_RECONCILING'] },
             },
-        });
+        })).filter((o) => (o.accountSlot ?? 1) === accountSlot);
         for (const lo of localPendingOrders) {
             if (!lo.brokerOrderId)
                 continue;
@@ -135,9 +217,7 @@ export class ReconciliationService {
                 });
             }
         }
-        // Auto-promote delayed fills from our OWN strategy's ENTRY BUY orders into local Positions
-        // (e.g. when resting LMT BUY slices fill on BSE 5–60 seconds after initial order submission).
-        // Only ever auto-syncs contracts where our strategy placed ENTRY BUY orders today.
+        // Auto-promote delayed fills from THIS account slot's ENTRY BUY orders
         let didAutoSyncPosition = false;
         for (const bp of brokerSensexPositions) {
             const brokerNetQty = Number(bp.netqty);
@@ -149,7 +229,16 @@ export class ReconciliationService {
                 : undefined;
             if (localMatch && localMatch.openQuantity >= brokerNetQty)
                 continue;
-            const strategyEntryOrders = await prisma.orders.findMany({
+            const hasActiveExitInFlight = localPendingOrders.some((o) => o.brokerTradingSymbol === bp.tsym &&
+                o.transactionType === 'SELL' &&
+                ['EXIT_INITIAL_SL', 'EXIT_BREAKEVEN', 'EXIT_TIME_15_15', 'EXIT_MANUAL', 'EXIT_EMERGENCY'].includes(o.purpose)) ||
+                orderBook.some((o) => o.exch === 'BFO' &&
+                    o.tsym === bp.tsym &&
+                    String(o.trantype ?? '').toUpperCase() === 'S' &&
+                    ['OPEN', 'PENDING', 'PARTIALLY_FILLED'].includes(o.status.toUpperCase()));
+            if (hasActiveExitInFlight)
+                continue;
+            const strategyEntryOrders = (await prisma.orders.findMany({
                 where: {
                     tradingDate,
                     isSimulated: false,
@@ -158,10 +247,9 @@ export class ReconciliationService {
                     brokerTradingSymbol: bp.tsym,
                 },
                 orderBy: { submittedAt: 'asc' },
-            });
+            })).filter((o) => (o.accountSlot ?? 1) === accountSlot);
             if (strategyEntryOrders.length === 0)
                 continue;
-            // Determine exact weighted-average entry price (broker daybuyavgprc is authoritative when present)
             let avgEntry = null;
             if (bp.daybuyavgprc && Number(bp.daybuyavgprc) > 0) {
                 avgEntry = new Decimal(bp.daybuyavgprc);
@@ -205,7 +293,6 @@ export class ReconciliationService {
                 });
             }
             else if (closedMatch) {
-                // Never insert a second duplicate Positions row for the same contract on the same day
                 const existingActiveSl = new Decimal(closedMatch.activeStopLoss.toString());
                 const nextActiveSl = closedMatch.breakevenActivated
                     ? Decimal.max(existingActiveSl, slState.entryPrice)
@@ -230,6 +317,8 @@ export class ReconciliationService {
             else {
                 syncedPos = await prisma.positions.create({
                     data: {
+                        accountSlot,
+                        accountClientId: session.clientId,
                         tradingDayId: firstOrd.tradingDayId,
                         tradingDate,
                         contractId: firstOrd.contractId ?? null,
@@ -256,7 +345,6 @@ export class ReconciliationService {
                 });
             }
             didAutoSyncPosition = true;
-            // Ensure StrategyState points to an active position & INITIAL_SL_ACTIVE
             const curState = await prisma.strategyState.findUnique({ where: { strategyId: 'SENSEX_MOMENTUM_V1' } });
             if (curState && !curState.activePositionId) {
                 await prisma.strategyState.update({
@@ -267,10 +355,11 @@ export class ReconciliationService {
                     },
                 });
             }
-            await auditLogger.log('SUCCESS', 'RECONCILIATION', `Auto-synced delayed strategy entry fills for ${syncedPos.tradingSymbol}: openQuantity=${brokerNetQty} (${lots}L) @ avg ₹${slState.entryPrice.toFixed(2)} | SL=₹${syncedPos.activeStopLoss.toString()}`, { positionId: syncedPos.id, previousQty: localMatch?.openQuantity ?? 0, syncedQty: brokerNetQty }, tradingDate);
+            await auditLogger.log('SUCCESS', 'RECONCILIATION', `[ACC ${accountSlot}] Auto-synced delayed strategy entry fills for ${syncedPos.tradingSymbol}: openQuantity=${brokerNetQty} (${lots}L) @ avg ₹${slState.entryPrice.toFixed(2)} | SL=₹${syncedPos.activeStopLoss.toString()}`, { accountSlot, positionId: syncedPos.id, previousQty: localMatch?.openQuantity ?? 0, syncedQty: brokerNetQty }, tradingDate);
             if (this.onPositionSynced) {
                 await this.onPositionSynced({
                     positionId: syncedPos.id,
+                    accountSlot,
                     tradingMode: syncedPos.tradingMode,
                     exchange: syncedPos.exchange,
                     token: syncedPos.token,
@@ -285,22 +374,20 @@ export class ReconciliationService {
                 });
             }
         }
-        // Reload local open positions if any delayed strategy entry fills were just promoted
         const finalLocalLivePositions = didAutoSyncPosition
-            ? await prisma.positions.findMany({
+            ? (await prisma.positions.findMany({
                 where: { tradingDate, isOpen: true, isSimulated: false },
-            })
+            })).filter((p) => (p.accountSlot ?? 1) === accountSlot)
             : localLivePositions;
-        // Compare broker net quantities vs local open positions
         let restoredPositionId = null;
         for (const bp of brokerSensexPositions) {
             const brokerNetQty = Number(bp.netqty);
             const localMatch = finalLocalLivePositions.find((lp) => lp.tradingSymbol === bp.tsym);
             if (!localMatch) {
-                mismatches.push(`Broker has open BFO SENSEX position ${bp.tsym} netqty=${brokerNetQty}, but no matching open local position exists.`);
+                mismatches.push(`[ACC ${accountSlot}] Broker has open BFO SENSEX position ${bp.tsym} netqty=${brokerNetQty}, but no matching open local position exists.`);
             }
             else if (localMatch.openQuantity !== brokerNetQty) {
-                mismatches.push(`Quantity mismatch for ${bp.tsym}: broker netqty=${brokerNetQty} != local openQuantity=${localMatch.openQuantity}.`);
+                mismatches.push(`[ACC ${accountSlot}] Quantity mismatch for ${bp.tsym}: broker netqty=${brokerNetQty} != local openQuantity=${localMatch.openQuantity}.`);
             }
             else {
                 restoredPositionId = localMatch.id;
@@ -309,7 +396,6 @@ export class ReconciliationService {
         for (const lp of finalLocalLivePositions) {
             const brokerMatch = brokerSensexPositions.find((bp) => bp.tsym === lp.tradingSymbol);
             if (!brokerMatch) {
-                // Check if MYNT exchange-side SL-LMT already closed this leg on BSE (netqty = 0, daysellqty >= openQuantity)
                 const closedBrokerRow = positionBook.find((p) => p.exch === lp.exchange &&
                     p.tsym === lp.tradingSymbol &&
                     Number(p.netqty ?? 0) === 0 &&
@@ -321,9 +407,10 @@ export class ReconciliationService {
                     const sellAvg = closedBrokerRow.daysellavgprc && Number(closedBrokerRow.daysellavgprc) > 0
                         ? new Decimal(closedBrokerRow.daysellavgprc)
                         : null;
-                    await auditLogger.log('INFO', 'RECONCILIATION', `Detected MYNT exchange-side SL fill for ${lp.tradingSymbol} (daysellqty=${closedBrokerRow.daysellqty}, avg=₹${sellAvg?.toFixed(2) ?? 'N/A'}). Closing leg & triggering linked exit for any remaining open sibling legs.`, { positionId: lp.id, exitReason }, tradingDate);
+                    await auditLogger.log('INFO', 'RECONCILIATION', `[ACC ${accountSlot}] Detected MYNT exchange-side SL fill for ${lp.tradingSymbol} (daysellqty=${closedBrokerRow.daysellqty}, avg=₹${sellAvg?.toFixed(2) ?? 'N/A'}). Closing leg & triggering linked exit for any remaining open sibling legs in Account ${accountSlot}.`, { accountSlot, positionId: lp.id, exitReason }, tradingDate);
                     await this.onPositionClosedByBrokerSl({
                         positionId: lp.id,
+                        accountSlot,
                         tradingDate,
                         tradingSymbol: lp.tradingSymbol,
                         exitReason,
@@ -331,61 +418,34 @@ export class ReconciliationService {
                     });
                     continue;
                 }
-                mismatches.push(`Local DB shows open position ${lp.tradingSymbol} qty=${lp.openQuantity}, but broker PositionBook shows 0 net quantity.`);
+                mismatches.push(`[ACC ${accountSlot}] Local DB shows open position ${lp.tradingSymbol} qty=${lp.openQuantity}, but broker PositionBook shows 0 net quantity.`);
             }
         }
-        if (mismatches.length > 0) {
-            await this.flagReconciliationRequired(mismatches.join(' | '), tradingDate);
-            return {
-                healthy: false,
-                mismatches,
-                pendingOrdersCount: brokerPendingOrders.length,
-                openBrokerPositionsCount: brokerSensexPositions.length,
-                restoredPositionId,
-                checkedAt: new Date().toISOString(),
-            };
+        if (mismatches.length === 0) {
+            if (brokerSensexPositions.length === 0 && finalLocalLivePositions.length === 0) {
+                await this.syncClosedDayFinancialsFromZebu(accountSlot, tradingDate, positionBook);
+            }
+            await auditLogger.log('INFO', 'RECONCILIATION', `[ACC ${accountSlot}] Broker reconciliation passed: ${brokerSensexPositions.length} open SENSEX positions, ${brokerPendingOrders.length} pending orders.`, { accountSlot, restoredPositionId }, tradingDate);
         }
-        // Clear reconciliation freeze if healthy (and reset stale RECONCILIATION_REQUIRED display status)
-        await prisma.strategyState.updateMany({
-            where: { strategyId: 'SENSEX_MOMENTUM_V1' },
-            data: { reconciliationRequired: false, reconciliationMessage: null },
-        });
-        await prisma.strategyState.updateMany({
-            where: { strategyId: 'SENSEX_MOMENTUM_V1', status: 'RECONCILIATION_REQUIRED' },
-            data: {
-                status: brokerSensexPositions.length > 0
-                    ? 'INITIAL_SL_ACTIVE'
-                    : isBeforeMarketOpen(new Date())
-                        ? 'WAITING_FOR_MARKET_OPEN'
-                        : 'WAITING_FOR_SIGNAL',
-            },
-        });
-        // When all today's LIVE legs are flat, sync final realized P&L and Zebu Limits.brokerage
-        // directly from Zebu MYNT so any post-fill RMS brokerage settlement matches Zebu 100%.
-        if (brokerSensexPositions.length === 0 && finalLocalLivePositions.length === 0) {
-            await this.syncClosedDayFinancialsFromZebu(tradingDate, positionBook, session.clientId, session.accountId, session.sessionToken);
-        }
-        await auditLogger.log('INFO', 'RECONCILIATION', `Broker reconciliation passed: ${brokerSensexPositions.length} open SENSEX positions, ${brokerPendingOrders.length} pending orders.`, { restoredPositionId }, tradingDate);
         return {
-            healthy: true,
-            mismatches: [],
+            mismatches,
             pendingOrdersCount: brokerPendingOrders.length,
             openBrokerPositionsCount: brokerSensexPositions.length,
             restoredPositionId,
-            checkedAt: new Date().toISOString(),
         };
     }
-    async syncClosedDayFinancialsFromZebu(tradingDate, positionBook, clientId, accountId, sessionToken) {
+    async syncClosedDayFinancialsFromZebu(accountSlot, tradingDate, positionBook) {
         try {
-            const closedLegs = await prisma.positions.findMany({
+            const allClosedLegs = await prisma.positions.findMany({
                 where: { tradingDate, isOpen: false, isSimulated: false },
                 orderBy: { closedAt: 'asc' },
             });
-            if (closedLegs.length === 0)
+            const slotClosedLegs = allClosedLegs.filter((l) => (l.accountSlot ?? 1) === accountSlot);
+            if (slotClosedLegs.length === 0)
                 return;
-            const legUpdates = [];
+            let anyChanged = false;
             const seenContractKeys = new Set();
-            for (const leg of closedLegs) {
+            for (const leg of slotClosedLegs) {
                 const bp = positionBook.find((p) => p.exch === leg.exchange &&
                     p.tsym === leg.tradingSymbol &&
                     Number(p.netqty ?? 0) === 0 &&
@@ -408,56 +468,52 @@ export class ReconciliationService {
                         grossPnl = alreadyAttributed ? new Decimal(0) : new Decimal(bp.rpnl).toDecimalPlaces(4);
                     }
                 }
-                // Brokerage/charges excluded from website P&L
-                legUpdates.push({
-                    id: leg.id,
-                    entryPrice,
-                    exitPrice,
-                    grossPnl,
-                    charges: new Decimal(0),
-                });
-            }
-            let anyChanged = false;
-            let aggGross = new Decimal(0);
-            let aggCharges = new Decimal(0);
-            let aggNet = new Decimal(0);
-            let winCount = 0;
-            let lossCount = 0;
-            for (let i = 0; i < closedLegs.length; i++) {
-                const leg = closedLegs[i];
-                const upd = legUpdates[i];
-                const updNet = upd.grossPnl.minus(upd.charges).toDecimalPlaces(4);
+                const charges = new Decimal(0);
+                const updNet = grossPnl.toDecimalPlaces(4);
                 const prevGross = new Decimal(leg.grossPnl?.toString() ?? '0');
-                const prevCharges = new Decimal(leg.estimatedCharges?.toString() ?? '0');
                 const prevNet = new Decimal(leg.netPnl?.toString() ?? '0');
-                if (upd.grossPnl.minus(prevGross).abs().gte('0.01') ||
-                    upd.charges.minus(prevCharges).abs().gte('0.01') ||
+                if (grossPnl.minus(prevGross).abs().gte('0.01') ||
                     updNet.minus(prevNet).abs().gte('0.01')) {
                     anyChanged = true;
                     await prisma.positions.update({
                         where: { id: leg.id },
                         data: {
-                            averageEntryPrice: upd.entryPrice.toFixed(4),
-                            averageExitPrice: upd.exitPrice.toFixed(4),
-                            grossPnl: upd.grossPnl.toFixed(4),
-                            estimatedCharges: upd.charges.toFixed(4),
+                            averageEntryPrice: entryPrice.toFixed(4),
+                            averageExitPrice: exitPrice.toFixed(4),
+                            grossPnl: grossPnl.toFixed(4),
+                            estimatedCharges: charges.toFixed(4),
                             netPnl: updNet.toFixed(4),
                         },
                     });
                 }
-                aggGross = aggGross.plus(upd.grossPnl);
-                aggCharges = aggCharges.plus(upd.charges);
-                aggNet = aggNet.plus(updNet);
-                if (updNet.gt(0))
+            }
+            if (!anyChanged)
+                return;
+            // Aggregate totals cleanly across ALL accounts' closed legs for tradingDate
+            const refreshedClosed = await prisma.positions.findMany({
+                where: { tradingDate, isOpen: false, isSimulated: false },
+            });
+            let aggGross = new Decimal(0);
+            let aggNet = new Decimal(0);
+            let winCount = 0;
+            let lossCount = 0;
+            for (const leg of refreshedClosed) {
+                const g = new Decimal(leg.grossPnl?.toString() ?? '0');
+                const n = new Decimal(leg.netPnl?.toString() ?? '0');
+                aggGross = aggGross.plus(g);
+                aggNet = aggNet.plus(n);
+                if (n.gt(0))
                     winCount += 1;
                 else
                     lossCount += 1;
             }
-            if (!anyChanged)
-                return;
-            const capSnap = await prisma.dailyCapitalSnapshot.findUnique({ where: { tradingDate } });
-            const allocated = capSnap ? new Decimal(capSnap.allocatedCapital.toString()) : null;
-            const starting = capSnap ? new Decimal(capSnap.startingCapital.toString()) : null;
+            const capSnaps = await prisma.dailyCapitalSnapshot.findMany({ where: { tradingDate } });
+            const allocated = capSnaps.length > 0
+                ? capSnaps.reduce((s, c) => s.plus(new Decimal(c.allocatedCapital.toString())), new Decimal(0))
+                : null;
+            const starting = capSnaps.length > 0
+                ? capSnaps.reduce((s, c) => s.plus(new Decimal(c.startingCapital.toString())), new Decimal(0))
+                : null;
             const retAlloc = allocated && allocated.gt(0) ? aggNet.div(allocated).mul(100).toDecimalPlaces(4) : null;
             const retStart = starting && starting.gt(0) ? aggNet.div(starting).mul(100).toDecimalPlaces(4) : null;
             const tradeStatus = aggNet.gte(0) ? 'PROFIT' : 'LOSS';
@@ -465,11 +521,11 @@ export class ReconciliationService {
                 prisma.dailyPerformance.updateMany({
                     where: { tradingDate },
                     data: {
-                        totalTrades: closedLegs.length,
+                        totalTrades: refreshedClosed.length,
                         winningTrades: winCount,
                         losingTrades: lossCount,
                         grossPnl: aggGross.toFixed(4),
-                        totalCharges: aggCharges.toFixed(4),
+                        totalCharges: '0.0000',
                         netPnl: aggNet.toFixed(4),
                     },
                 }),
@@ -484,18 +540,18 @@ export class ReconciliationService {
                     where: { tradingDate },
                     data: {
                         grossPnl: aggGross.toFixed(4),
-                        brokerage: aggCharges.toFixed(4),
+                        brokerage: '0.0000',
                         exchangeCharges: '0.0000',
                         taxes: '0.0000',
                         otherCharges: '0.0000',
-                        totalCharges: aggCharges.toFixed(4),
+                        totalCharges: '0.0000',
                         netPnl: aggNet.toFixed(4),
                         returnOnAllocatedPct: retAlloc ? retAlloc.toFixed(4) : null,
                         returnOnStartingPct: retStart ? retStart.toFixed(4) : null,
                     },
                 }),
             ]);
-            await auditLogger.log('SUCCESS', 'RECONCILIATION', `Synced final day P&L directly from Zebu MYNT: Realized P&L=₹${aggNet.toFixed(2)}`, { totalLegs: closedLegs.length }, tradingDate);
+            await auditLogger.log('SUCCESS', 'RECONCILIATION', `[ACC ${accountSlot}] Synced final day P&L directly from Zebu MYNT: Consolidated Realized P&L=₹${aggNet.toFixed(2)}`, { accountSlot, totalLegs: refreshedClosed.length }, tradingDate);
         }
         catch {
             // Non-fatal in unit test mocks or transient Zebu downtime

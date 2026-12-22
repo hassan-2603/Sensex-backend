@@ -1,11 +1,11 @@
 import { Router } from 'express';
 import { prisma } from '../db/prisma.js';
-import { formatIstIso } from '../utils/time.js';
 import { MarketDataService } from '../services/market/marketDataService.js';
-import { ZebuAccountService } from '../services/zebu/service.js';
+import { ZebuAccountManager } from '../services/zebu/accountManager.js';
+import { formatIstIso } from '../utils/time.js';
 
 export function createHealthRouter(
-  zebuAccount: ZebuAccountService,
+  accountManager: ZebuAccountManager,
   marketData: MarketDataService
 ): Router {
   const router = Router();
@@ -20,12 +20,14 @@ export function createHealthRouter(
     }
 
     const wsStatus = marketData.getMarketStatus();
-    const zebuStatus = await zebuAccount.getPublicStatus().catch(() => null);
+    const zebuStatus = await accountManager.getAggregatedPublicStatus().catch(() => null);
 
     res.status(dbHealthy ? 200 : 503).json({
       status: dbHealthy ? 'ok' : 'degraded',
       database: dbHealthy ? 'connected' : 'disconnected',
       brokerConnection: zebuStatus?.connectionStatus ?? 'UNKNOWN',
+      connectedAccounts: zebuStatus?.connectedCount ?? 0,
+      enabledAccounts: zebuStatus?.enabledCount ?? 0,
       marketWsConnected: wsStatus.connected,
       marketFeedStale: wsStatus.stale,
       serverTimeIst: formatIstIso(),

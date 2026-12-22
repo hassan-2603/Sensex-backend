@@ -3,6 +3,7 @@ import { prisma } from '../../db/prisma.js';
 import { Decimal } from '../../utils/decimal.js';
 import { getIstDateString } from '../../utils/time.js';
 import { auditLogger } from '../audit/auditLogger.js';
+import { ZebuAccountManager } from '../zebu/accountManager.js';
 import { ZebuAccountService } from '../zebu/service.js';
 import {
   calculateAllocatedCapital,
@@ -20,7 +21,14 @@ export interface SaveCapitalConfigInput {
 }
 
 export class CapitalService {
-  constructor(private readonly zebuAccount: ZebuAccountService) {}
+  constructor(private readonly zebuAccount: ZebuAccountManager | ZebuAccountService) {}
+
+  private getAccountService(accountSlot: number = 1): ZebuAccountService {
+    if ('getAccount' in this.zebuAccount) {
+      return this.zebuAccount.getAccount(accountSlot);
+    }
+    return this.zebuAccount;
+  }
 
   async getOrCreateConfig() {
     return prisma.capitalConfiguration.upsert({
@@ -84,9 +92,10 @@ export class CapitalService {
   }
 
   /**
-   * Retrieves verified account funds from Zebu (live modes) or configured paper capital (PAPER mode).
+   * Retrieves verified account funds from Zebu (live modes) for a specific account slot
+   * or configured paper capital (PAPER mode).
    */
-  async getVerifiedFundsSnapshot(): Promise<{
+  async getVerifiedFundsSnapshot(accountSlot: number = 1): Promise<{
     verified: boolean;
     startingCapital: Decimal | null;
     availableFunds: Decimal | null;
@@ -110,7 +119,8 @@ export class CapitalService {
       };
     }
 
-    const session = this.zebuAccount.getActiveSession();
+    const accountService = this.getAccountService(accountSlot);
+    const session = accountService.getActiveSession();
     if (!session) {
       return {
         verified: false,
@@ -118,11 +128,11 @@ export class CapitalService {
         availableFunds: null,
         existingExposure: new Decimal(0),
         source: 'ZEBU_LIVE',
-        reason: 'Zebu account is not authenticated; cannot verify live account funds.',
+        reason: `[ACC ${accountSlot}] Zebu account is not authenticated; cannot verify live account funds.`,
       };
     }
 
-    const refreshed = await this.zebuAccount.refreshMargin();
+    const refreshed = await accountService.refreshMargin();
     if (refreshed === null || refreshed.lt(0)) {
       return {
         verified: false,
@@ -130,7 +140,7 @@ export class CapitalService {
         availableFunds: null,
         existingExposure: new Decimal(0),
         source: 'ZEBU_LIVE',
-        reason: 'Unable to retrieve verified available margin from Zebu Limits API.',
+        reason: `[ACC ${accountSlot}] Unable to retrieve verified available margin from Zebu Limits API.`,
       };
     }
 
@@ -144,10 +154,10 @@ export class CapitalService {
   }
 
   /**
-   * Captures and persists the immutable DailyCapitalSnapshot for the trading day
+   * Captures and persists the immutable DailyCapitalSnapshot for each connected/executable account slot
    * when automation starts. Never silently mutates startingCapital intraday.
    */
-  async lockAndSnapshotForSession(tradingDate: string = getIstDateString()) {
+  async lockAndSnapshotForSession(tradingDate: string = getIstDateString(), explicitSlot?: number) {
     const capCfg = await this.getOrCreateConfig();
 
     if (!capCfg.allocationMode) {
@@ -163,78 +173,112 @@ export class CapitalService {
       throw new Error('Cannot start automation: Explicitly confirm the final allocation configuration first.');
     }
 
-    const funds = await this.getVerifiedFundsSnapshot();
-    if (!funds.verified || !funds.startingCapital || !funds.availableFunds) {
-      throw new Error(funds.reason ?? 'Cannot start automation: Account balance or available funds cannot be verified.');
-    }
-    if (funds.startingCapital.lte(0) || funds.availableFunds.lte(0)) {
-      throw new Error(
-        'Cannot start automation: Live Zebu available balance is ₹0. Wait for Zebu morning BOD margin to load, click Refresh Margin, and try again.'
-      );
+    const strategyCfg = await prisma.strategyConfigurations.findUnique({
+      where: { strategyId: 'SENSEX_MOMENTUM_V1' },
+    });
+    const tradingMode = strategyCfg?.tradingMode ?? 'PAPER';
+
+    let targetSlots: number[];
+    if (explicitSlot !== undefined) {
+      targetSlots = [explicitSlot];
+    } else if ('getExecutableAccounts' in this.zebuAccount) {
+      if (tradingMode === 'PAPER') {
+        const exec = await this.zebuAccount.getExecutableAccounts(tradingMode);
+        targetSlots = exec.map((a) => a.accountSlot);
+      } else {
+        targetSlots = this.zebuAccount.getConnectedEnabledAccounts().map((a) => a.accountSlot);
+        if (targetSlots.length === 0) {
+          throw new Error('Cannot start automation: Connect at least one enabled Zebu MYNT account first.');
+        }
+      }
+    } else {
+      targetSlots = [1];
     }
 
+    const pct = new Decimal(capCfg.capitalPercentage.toString());
     const tradingDay = await prisma.tradingDays.upsert({
       where: { tradingDate },
       create: { tradingDate },
       update: {},
     });
 
-    const pct = new Decimal(capCfg.capitalPercentage.toString());
-    const existingSnapshot = await prisma.dailyCapitalSnapshot.findUnique({ where: { tradingDate } });
+    const lockSlot = async (slot: number) => {
+      const funds = await this.getVerifiedFundsSnapshot(slot);
+      if (!funds.verified || !funds.startingCapital || !funds.availableFunds) {
+        throw new Error(funds.reason ?? `[ACC ${slot}] Account balance or available funds cannot be verified.`);
+      }
+      if (funds.startingCapital.lte(0) || funds.availableFunds.lte(0)) {
+        throw new Error(
+          `[ACC ${slot}] Live Zebu available balance is ₹0. Wait for Zebu morning BOD margin to load, click Refresh Margin, and try again.`
+        );
+      }
 
-    // Preserve immutable positive startingCapital if snapshot already exists for today; replace if previous snapshot was ₹0
-    const existingStart = existingSnapshot ? new Decimal(existingSnapshot.startingCapital.toString()) : new Decimal(0);
-    const startingCapital = existingStart.gt(0) ? existingStart : funds.startingCapital;
-    const allocatedCapital = calculateAllocatedCapital(startingCapital, pct);
-
-    const snapshot = await prisma.$transaction(async (tx) => {
-      const snap = existingSnapshot
-        ? await tx.dailyCapitalSnapshot.update({
-            where: { tradingDate },
-            data: {
-              startingCapital: startingCapital.toFixed(4),
-              availableFunds: funds.availableFunds!.toFixed(4),
-              allocatedCapital: allocatedCapital.toFixed(4),
-              remainingCapital: allocatedCapital.minus(new Decimal(existingSnapshot.actualCapitalUsed.toString())).toFixed(4),
-              allocationMode: capCfg.allocationMode!,
-              capitalPercentage: pct.toFixed(4),
-            },
-          })
-        : await tx.dailyCapitalSnapshot.create({
-            data: {
-              tradingDayId: tradingDay.id,
-              tradingDate,
-              startingCapital: startingCapital.toFixed(4),
-              availableFunds: funds.availableFunds!.toFixed(4),
-              existingExposure: funds.existingExposure.toFixed(4),
-              allocatedCapital: allocatedCapital.toFixed(4),
-              reservedCapital: '0.0000',
-              actualCapitalUsed: '0.0000',
-              remainingCapital: allocatedCapital.toFixed(4),
-              allocationMode: capCfg.allocationMode!,
-              capitalPercentage: pct.toFixed(4),
-            },
-          });
-
-      await tx.capitalConfiguration.update({
-        where: { strategyId: 'SENSEX_MOMENTUM_V1' },
-        data: {
-          lockedForSession: true,
-          lockedTradingDate: tradingDate,
-        },
+      const existingSnapshot = await prisma.dailyCapitalSnapshot.findUnique({
+        where: { tradingDate_accountSlot: { tradingDate, accountSlot: slot } },
       });
 
-      return snap;
-    });
+      const existingStart = existingSnapshot ? new Decimal(existingSnapshot.startingCapital.toString()) : new Decimal(0);
+      const startingCapital = existingStart.gt(0) ? existingStart : funds.startingCapital;
+      const allocatedCapital = calculateAllocatedCapital(startingCapital, pct);
 
-    await auditLogger.log(
-      'SUCCESS',
-      'CAPITAL',
-      `Session capital locked (${capCfg.allocationMode}): Starting=₹${startingCapital.toFixed(2)}, Allocation=${pct.toFixed(2)}% (₹${allocatedCapital.toFixed(2)})`,
-      { tradingDate, allocationMode: capCfg.allocationMode }
-    );
+      const snapshot = await prisma.$transaction(async (tx) => {
+        const snap = existingSnapshot
+          ? await tx.dailyCapitalSnapshot.update({
+              where: { tradingDate_accountSlot: { tradingDate, accountSlot: slot } },
+              data: {
+                startingCapital: startingCapital.toFixed(4),
+                availableFunds: funds.availableFunds!.toFixed(4),
+                allocatedCapital: allocatedCapital.toFixed(4),
+                remainingCapital: allocatedCapital.minus(new Decimal(existingSnapshot.actualCapitalUsed.toString())).toFixed(4),
+                allocationMode: capCfg.allocationMode!,
+                capitalPercentage: pct.toFixed(4),
+              },
+            })
+          : await tx.dailyCapitalSnapshot.create({
+              data: {
+                accountSlot: slot,
+                tradingDayId: tradingDay.id,
+                tradingDate,
+                startingCapital: startingCapital.toFixed(4),
+                availableFunds: funds.availableFunds!.toFixed(4),
+                existingExposure: funds.existingExposure.toFixed(4),
+                allocatedCapital: allocatedCapital.toFixed(4),
+                reservedCapital: '0.0000',
+                actualCapitalUsed: '0.0000',
+                remainingCapital: allocatedCapital.toFixed(4),
+                allocationMode: capCfg.allocationMode!,
+                capitalPercentage: pct.toFixed(4),
+              },
+            });
 
-    return snapshot;
+        await tx.capitalConfiguration.update({
+          where: { strategyId: 'SENSEX_MOMENTUM_V1' },
+          data: {
+            lockedForSession: true,
+            lockedTradingDate: tradingDate,
+          },
+        });
+
+        return snap;
+      });
+
+      await auditLogger.log(
+        'SUCCESS',
+        'CAPITAL',
+        `[ACC ${slot}] Session capital locked (${capCfg.allocationMode}): Starting=₹${startingCapital.toFixed(2)}, Allocation=${pct.toFixed(2)}% (₹${allocatedCapital.toFixed(2)})`,
+        { tradingDate, accountSlot: slot, allocationMode: capCfg.allocationMode }
+      );
+      return snapshot;
+    };
+
+    const settled = await Promise.allSettled(targetSlots.map((slot) => lockSlot(slot)));
+    const firstFulfilled = settled.find((r) => r.status === 'fulfilled');
+    if (!firstFulfilled || firstFulfilled.status !== 'fulfilled') {
+      const firstErr = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      throw firstErr?.reason instanceof Error ? firstErr.reason : new Error('Failed to lock session capital.');
+    }
+
+    return firstFulfilled.value;
   }
 
   async unlockSession(): Promise<void> {
@@ -245,9 +289,10 @@ export class CapitalService {
   }
 
   /**
-   * Computes live allocation preview or pre-order authoritative evaluation.
+   * Computes live allocation preview or pre-order authoritative evaluation for a specific account slot.
    */
   async evaluateForOrderOrPreview(params: {
+    accountSlot?: number;
     optionPremium: Decimal.Value | null;
     lotSize: number | null;
     tickSize?: Decimal.Value | null;
@@ -260,10 +305,13 @@ export class CapitalService {
     persistAudit?: boolean;
     tradingDate?: string;
   }): Promise<CapitalAllocationResult> {
+    const accountSlot = params.accountSlot ?? 1;
     const today = params.tradingDate ?? getIstDateString();
     const capCfg = await this.getOrCreateConfig();
-    const existingSnap = await prisma.dailyCapitalSnapshot.findUnique({ where: { tradingDate: today } });
-    const liveFunds = await this.getVerifiedFundsSnapshot();
+    const existingSnap = await prisma.dailyCapitalSnapshot.findUnique({
+      where: { tradingDate_accountSlot: { tradingDate: today, accountSlot } },
+    });
+    const liveFunds = await this.getVerifiedFundsSnapshot(accountSlot);
 
     const allocationMode =
       params.overrideConfig?.allocationMode !== undefined
@@ -278,7 +326,7 @@ export class CapitalService {
     const fixedLots =
       params.overrideConfig?.fixedLots !== undefined ? params.overrideConfig.fixedLots : capCfg.fixedLots;
 
-    // Starting capital is strictly from the immutable persisted session snapshot if one exists
+    // Starting capital is strictly from the immutable persisted session snapshot if one exists for this slot
     const startingCapital = existingSnap
       ? new Decimal(existingSnap.startingCapital.toString())
       : params.overrideConfig?.paperStartingCap && liveFunds.source === 'PAPER_SIMULATED'
@@ -304,6 +352,7 @@ export class CapitalService {
     if (params.persistAudit && allocationMode) {
       await prisma.capitalAllocationAudit.create({
         data: {
+          accountSlot,
           tradingDate: today,
           allocationMode,
           startingCapital: result.startingCapital.toFixed(4),
@@ -326,17 +375,19 @@ export class CapitalService {
   }
 
   /**
-   * Records actual capital committed upon entry fill inside PostgreSQL.
+   * Records actual capital committed upon entry fill inside PostgreSQL for a specific account slot.
    */
-  async recordActualCapitalCommitted(tradingDate: string, actualCost: Decimal): Promise<void> {
-    const snap = await prisma.dailyCapitalSnapshot.findUnique({ where: { tradingDate } });
+  async recordActualCapitalCommitted(tradingDate: string, actualCost: Decimal, accountSlot: number = 1): Promise<void> {
+    const snap = await prisma.dailyCapitalSnapshot.findUnique({
+      where: { tradingDate_accountSlot: { tradingDate, accountSlot } },
+    });
     if (!snap) return;
 
     const allocated = new Decimal(snap.allocatedCapital.toString());
     const remaining = Decimal.max(0, allocated.minus(actualCost));
 
     await prisma.dailyCapitalSnapshot.update({
-      where: { tradingDate },
+      where: { tradingDate_accountSlot: { tradingDate, accountSlot } },
       data: {
         actualCapitalUsed: actualCost.toFixed(4),
         remainingCapital: remaining.toFixed(4),

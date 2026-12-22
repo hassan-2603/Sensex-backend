@@ -10,6 +10,15 @@ export class MultiStrikeService {
         this.zebuAccount = zebuAccount;
         this.marketData = marketData;
     }
+    getPreviewAccount(accountSlot) {
+        if ('getAccount' in this.zebuAccount) {
+            if (accountSlot)
+                return this.zebuAccount.getAccount(accountSlot);
+            const firstConnected = this.zebuAccount.getConnectedEnabledAccounts()[0] ?? this.zebuAccount.getAllConnectedAccounts()[0];
+            return firstConnected ?? this.zebuAccount.getAccount(1);
+        }
+        return this.zebuAccount;
+    }
     async getOrCreateConfig() {
         return prisma.multiStrikeConfiguration.upsert({
             where: { strategyId: 'SENSEX_MOMENTUM_V1' },
@@ -56,8 +65,9 @@ export class MultiStrikeService {
         if (!isAllowedStrikeCount(strikeCount)) {
             throw new Error('Number of strikes must be one of: 1, 2, 3, 5, 7, 9, or 11.');
         }
-        const session = this.zebuAccount.getActiveSession();
-        const liveBalance = session ? (await this.zebuAccount.refreshMargin()) ?? session.availableMargin : null;
+        const previewAcc = this.getPreviewAccount(params?.accountSlot);
+        const session = previewAcc.getActiveSession();
+        const liveBalance = session ? (await previewAcc.refreshMargin()) ?? session.availableMargin : null;
         const pattern = STRIKE_PATTERNS[strikeCount];
         const availableTradeCapital = liveBalance && liveBalance.gt(0) && capitalPercentage > 0 && capitalPercentage <= 100
             ? liveBalance.mul(capitalPercentage).div(100).toDecimalPlaces(4, Decimal.ROUND_DOWN)
@@ -189,6 +199,7 @@ export class MultiStrikeService {
                 confirmedAt: saved.confirmedAt?.toISOString() ?? null,
             },
             preview: {
+                accountSlot: previewAcc.accountSlot,
                 zebuConnected: Boolean(session),
                 accountBalance: liveBalance?.toFixed(2) ?? null,
                 capitalPercentage: new Decimal(capitalPercentage).toFixed(2),
@@ -224,6 +235,7 @@ export class MultiStrikeService {
         return prisma.multiStrikeExecutionAudit.upsert({
             where: { executionGroupId: params.executionGroupId },
             create: {
+                accountSlot: params.accountSlot ?? 1,
                 executionGroupId: params.executionGroupId,
                 tradingDate: params.tradingDate,
                 signalId: params.signalId ?? null,

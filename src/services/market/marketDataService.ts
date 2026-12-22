@@ -12,7 +12,8 @@ import {
 } from '../../utils/time.js';
 import { auditLogger } from '../audit/auditLogger.js';
 import { IBrokerClient, NormalizedTick } from '../zebu/types.js';
-import { ZebuAccountService } from '../zebu/service.js';
+import { VerifiedZebuSession, ZebuAccountService } from '../zebu/service.js';
+import type { ZebuAccountManager } from '../zebu/accountManager.js';
 import { ZebuMarketWebSocket } from '../zebu/websocket.js';
 import { CandleBar, CandleBuilder, CandleSeriesType } from './candleBuilder.js';
 import { InstrumentMasterService, VerifiedOptionContract } from './instrumentMaster.js';
@@ -53,12 +54,26 @@ export class MarketDataService extends EventEmitter {
 
   constructor(
     private readonly brokerClient: IBrokerClient,
-    private readonly zebuAccount: ZebuAccountService,
+    private readonly zebuAccount: ZebuAccountManager | ZebuAccountService,
     public readonly zebuWs: ZebuMarketWebSocket,
     public readonly instrumentMaster: InstrumentMasterService
   ) {
     super();
     this.wireWebSocketEvents();
+  }
+
+  private getMarketSessionInfo(): { session: VerifiedZebuSession; client: IBrokerClient; accountSlot: number } | null {
+    if ('getMarketDataSession' in this.zebuAccount) {
+      const info = this.zebuAccount.getMarketDataSession();
+      if (info) {
+        this.brokerClient.setAuthMode?.(info.session.authMode);
+      }
+      return info;
+    }
+    const s = this.zebuAccount.getActiveSession();
+    if (!s) return null;
+    this.brokerClient.setAuthMode?.(s.authMode);
+    return { session: s, client: this.brokerClient, accountSlot: 1 };
   }
 
   private wireWebSocketEvents(): void {
@@ -174,11 +189,12 @@ export class MarketDataService extends EventEmitter {
       return existing;
     }
 
-    const session = this.zebuAccount.getActiveSession();
-    if (!session) return existing ?? null;
+    const info = this.getMarketSessionInfo();
+    if (!info) return existing ?? null;
+    const { session, client } = info;
 
     try {
-      const q = await this.brokerClient.getQuotes(session.clientId, exchange, token, session.sessionToken);
+      const q = await client.getQuotes(session.clientId, exchange, token, session.sessionToken);
       if (q.stat === 'Ok' && q.lp && Number(q.lp) > 0) {
         const meta =
           contract ??
@@ -278,10 +294,11 @@ export class MarketDataService extends EventEmitter {
    * 4. Refreshes BFO SENSEX weekly option chain & subscribes to ATM parity pair
    */
   async startLiveMarketData(): Promise<void> {
-    const session = this.zebuAccount.getActiveSession();
-    if (!session) {
+    const info = this.getMarketSessionInfo();
+    if (!info) {
       throw new Error('Cannot start live market data without an authenticated Zebu session.');
     }
+    const { session, client } = info;
 
     this.zebuWs.connect({
       uid: session.clientId,
@@ -297,7 +314,7 @@ export class MarketDataService extends EventEmitter {
       const idx = await this.instrumentMaster.discoverSensexIndex(session.clientId, session.sessionToken);
       this.zebuWs.subscribe(idx.exchange, idx.token);
 
-      const quote = await this.brokerClient.getQuotes(session.clientId, idx.exchange, idx.token, session.sessionToken);
+      const quote = await client.getQuotes(session.clientId, idx.exchange, idx.token, session.sessionToken);
       if (quote.stat === 'Ok' && quote.lp) {
         spot = Number(quote.lp);
         this.handleTick({
@@ -327,7 +344,7 @@ export class MarketDataService extends EventEmitter {
     // 2. If BSE cash spot was unavailable, derive spot from BFO SENSEX futures or public BSE SENSEX feed
     if (spot <= 0) {
       try {
-        const bfoSearch = await this.brokerClient.searchScrip(session.clientId, 'BFO', 'SENSEX', session.sessionToken);
+        const bfoSearch = await client.searchScrip(session.clientId, 'BFO', 'SENSEX', session.sessionToken);
         const fut = bfoSearch.values?.find(
           (v) =>
             v.exch === 'BFO' &&
@@ -336,7 +353,7 @@ export class MarketDataService extends EventEmitter {
             (v.optt === 'XX' || !v.optt || v.tsym.includes('FUT'))
         );
         if (fut) {
-          const futQuote = await this.brokerClient.getQuotes(session.clientId, 'BFO', fut.token, session.sessionToken);
+          const futQuote = await client.getQuotes(session.clientId, 'BFO', fut.token, session.sessionToken);
           if (futQuote.stat === 'Ok' && futQuote.lp && Number(futQuote.lp) > 0) {
             spot = Number(futQuote.lp);
           }
@@ -665,8 +682,9 @@ export class MarketDataService extends EventEmitter {
     }
 
     if (memCandles.length === 0 && seriesType === 'ACTUAL_SENSEX') {
-      const session = this.zebuAccount.getActiveSession();
-      if (session) {
+      const info = this.getMarketSessionInfo();
+      if (info) {
+        const { session } = info;
         try {
           const idx =
             this.instrumentMaster.getSensexIndex() ??
@@ -701,8 +719,9 @@ export class MarketDataService extends EventEmitter {
     expiry: string;
     source: 'TPSERIES_0915_PARITY' | 'LIVE_0915_OPEN';
   } | null> {
-    const session = this.zebuAccount.getActiveSession();
-    if (!session) return null;
+    const info = this.getMarketSessionInfo();
+    if (!info) return null;
+    const { session, client } = info;
 
     const open0915Sec = Math.floor(istToUtcDate(today, '09:15', 0).getTime() / 1000);
     const windowEndSec = open0915Sec + 180; // 09:15..09:18 window to ensure 09:15 bar is returned
@@ -712,7 +731,7 @@ export class MarketDataService extends EventEmitter {
     const idx = this.instrumentMaster.getSensexIndex();
     if (idx) {
       try {
-        const idxBars = await this.brokerClient.getTPSeries(
+        const idxBars = await client.getTPSeries(
           session.clientId,
           idx.exchange,
           idx.token,
@@ -786,8 +805,8 @@ export class MarketDataService extends EventEmitter {
     if (ce && pe) {
       try {
         const [ceBars, peBars] = await Promise.all([
-          this.brokerClient.getTPSeries(session.clientId, ce.exchange, ce.token, open0915Sec, windowEndSec, '1', session.sessionToken),
-          this.brokerClient.getTPSeries(session.clientId, pe.exchange, pe.token, open0915Sec, windowEndSec, '1', session.sessionToken),
+          client.getTPSeries(session.clientId, ce.exchange, ce.token, open0915Sec, windowEndSec, '1', session.sessionToken),
+          client.getTPSeries(session.clientId, pe.exchange, pe.token, open0915Sec, windowEndSec, '1', session.sessionToken),
         ]);
 
         const ce0915 = ceBars

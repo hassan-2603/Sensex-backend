@@ -4,6 +4,7 @@ import { Decimal } from '../../utils/decimal.js';
 import { auditLogger } from '../audit/auditLogger.js';
 import { MarketDataService } from '../market/marketDataService.js';
 import { selectNearestEligibleWeeklyExpiry } from '../market/instrumentMaster.js';
+import { ZebuAccountManager } from '../zebu/accountManager.js';
 import { ZebuAccountService } from '../zebu/service.js';
 import {
   AllowedStrikeCount,
@@ -23,9 +24,18 @@ export interface SaveMultiStrikeConfigInput {
 
 export class MultiStrikeService {
   constructor(
-    private readonly zebuAccount: ZebuAccountService,
+    private readonly zebuAccount: ZebuAccountManager | ZebuAccountService,
     private readonly marketData: MarketDataService
   ) {}
+
+  private getPreviewAccount(accountSlot?: number): ZebuAccountService {
+    if ('getAccount' in this.zebuAccount) {
+      if (accountSlot) return this.zebuAccount.getAccount(accountSlot);
+      const firstConnected = this.zebuAccount.getConnectedEnabledAccounts()[0] ?? this.zebuAccount.getAllConnectedAccounts()[0];
+      return firstConnected ?? this.zebuAccount.getAccount(1);
+    }
+    return this.zebuAccount;
+  }
 
   async getOrCreateConfig() {
     return prisma.multiStrikeConfiguration.upsert({
@@ -76,6 +86,7 @@ export class MultiStrikeService {
    * (zero hardcoded amounts) and live option chain contracts/premiums when available.
    */
   async computeLivePreview(params?: {
+    accountSlot?: number;
     strikeCount?: number;
     capitalPercentage?: number;
     direction?: OptionType;
@@ -90,8 +101,9 @@ export class MultiStrikeService {
       throw new Error('Number of strikes must be one of: 1, 2, 3, 5, 7, 9, or 11.');
     }
 
-    const session = this.zebuAccount.getActiveSession();
-    const liveBalance = session ? (await this.zebuAccount.refreshMargin()) ?? session.availableMargin : null;
+    const previewAcc = this.getPreviewAccount(params?.accountSlot);
+    const session = previewAcc.getActiveSession();
+    const liveBalance = session ? (await previewAcc.refreshMargin()) ?? session.availableMargin : null;
     const pattern = STRIKE_PATTERNS[strikeCount];
 
     const availableTradeCapital =
@@ -244,6 +256,7 @@ export class MultiStrikeService {
         confirmedAt: saved.confirmedAt?.toISOString() ?? null,
       },
       preview: {
+        accountSlot: previewAcc.accountSlot,
         zebuConnected: Boolean(session),
         accountBalance: liveBalance?.toFixed(2) ?? null,
         capitalPercentage: new Decimal(capitalPercentage).toFixed(2),
@@ -261,6 +274,7 @@ export class MultiStrikeService {
   }
 
   async recordExecutionAudit(params: {
+    accountSlot?: number;
     executionGroupId: string;
     tradingDate: string;
     signalId?: string;
@@ -292,6 +306,7 @@ export class MultiStrikeService {
     return prisma.multiStrikeExecutionAudit.upsert({
       where: { executionGroupId: params.executionGroupId },
       create: {
+        accountSlot: params.accountSlot ?? 1,
         executionGroupId: params.executionGroupId,
         tradingDate: params.tradingDate,
         signalId: params.signalId ?? null,

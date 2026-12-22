@@ -5,6 +5,7 @@ import { auditLogger } from '../services/audit/auditLogger.js';
 import { CapitalService } from '../services/capital/capitalService.js';
 import { MarketDataService } from '../services/market/marketDataService.js';
 import { SensexStrategyEngine } from '../services/strategy/sensexEngine.js';
+import { ZebuAccountManager } from '../services/zebu/accountManager.js';
 import { ZebuAccountService } from '../services/zebu/service.js';
 
 const updateConfigSchema = z.object({
@@ -28,7 +29,7 @@ const updateConfigSchema = z.object({
 
 export function createStrategyRouter(
   engine: SensexStrategyEngine,
-  zebuAccount: ZebuAccountService,
+  zebuAccount: ZebuAccountManager | ZebuAccountService,
   marketData: MarketDataService,
   capitalService: CapitalService
 ): Router {

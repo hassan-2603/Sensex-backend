@@ -17,6 +17,7 @@ const saveMultiStrikeSchema = z.object({
 });
 
 const previewMultiStrikeSchema = z.object({
+  accountSlot: z.coerce.number().int().min(1).max(4).optional(),
   strikeCount: z
     .number()
     .int()
@@ -31,9 +32,10 @@ const previewMultiStrikeSchema = z.object({
 export function createMultiStrikeRouter(multiStrikeService: MultiStrikeService): Router {
   const router = Router();
 
-  router.get('/config', async (_req, res) => {
+  router.get('/config', async (req, res) => {
     try {
-      const data = await multiStrikeService.computeLivePreview();
+      const slot = req.query.slot ? Number(req.query.slot) : undefined;
+      const data = await multiStrikeService.computeLivePreview({ accountSlot: slot });
       res.json(data);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load multi-strike configuration' });

@@ -120,6 +120,9 @@ enum CalendarTradeStatus {
 
 model BrokerCredentials {
   id                  String          @id @default(cuid())
+  accountSlot         Int             @unique @default(1) // 1, 2, 3, or 4
+  accountLabel        String          @default("Account 1")
+  executionEnabled    Boolean         @default(true)
   brokerName          String          @default("ZEBU_MYNT")
   clientId            String          @unique
   encryptedPassword   String
@@ -132,6 +135,8 @@ model BrokerCredentials {
   createdAt           DateTime        @default(now())
   updatedAt           DateTime        @updatedAt
   sessions            BrokerSessions[]
+
+  @@index([accountSlot, isActive])
 }
 
 // ============================================================================
@@ -140,6 +145,7 @@ model BrokerCredentials {
 
 model BrokerSessions {
   id                     String            @id @default(cuid())
+  accountSlot            Int               @default(1)
   credentialId           String
   credential             BrokerCredentials @relation(fields: [credentialId], references: [id], onDelete: Cascade)
   clientId               String
@@ -162,6 +168,7 @@ model BrokerSessions {
   createdAt              DateTime          @default(now())
   updatedAt              DateTime          @updatedAt
 
+  @@index([accountSlot, isActive])
   @@index([clientId, isActive])
 }
 
@@ -218,7 +225,7 @@ model TradingDays {
   positions           Positions[]
   strategyStates      StrategyState[]
   dailyPerformance    DailyPerformance?
-  capitalSnapshot     DailyCapitalSnapshot?
+  capitalSnapshots    DailyCapitalSnapshot[]
   tradeCalendar       TradeCalendar?
   dailyTradeRecord    DailyTradeRecord?
 }
@@ -358,6 +365,8 @@ model OptionContracts {
 model Orders {
   id                  String           @id @default(cuid())
   idempotencyKey      String           @unique
+  accountSlot         Int              @default(1)
+  accountClientId     String?
   strategyId          String           @default("SENSEX_MOMENTUM_V1")
   tradingDayId        String
   tradingDay          TradingDays      @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
@@ -382,7 +391,7 @@ model Orders {
   filledQuantity      Int              @default(0)
   pendingQuantity     Int              @default(0)
   averageFillPrice    Decimal?         @db.Decimal(18, 4)
-  brokerOrderId       String?          @unique
+  brokerOrderId       String?
   status              OrderStatus      @default(CREATED)
   purpose             String           // ENTRY | EXIT_INITIAL_SL | EXIT_BREAKEVEN | EXIT_TIME_15_15 | EXIT_MANUAL
   rejectionReason     String?
@@ -391,7 +400,9 @@ model Orders {
   updatedAt           DateTime         @updatedAt
   fills               OrderFills[]
 
+  @@unique([accountSlot, brokerOrderId])
   @@index([tradingDate, status])
+  @@index([tradingDate, accountSlot, status])
   @@index([brokerOrderId])
 }
 
@@ -419,6 +430,8 @@ model OrderFills {
 
 model Positions {
   id                    String           @id @default(cuid())
+  accountSlot           Int              @default(1)
+  accountClientId       String?
   strategyId            String           @default("SENSEX_MOMENTUM_V1")
   tradingDayId          String
   tradingDay            TradingDays      @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
@@ -455,6 +468,7 @@ model Positions {
   updatedAt             DateTime         @updatedAt
 
   @@index([tradingDate, isOpen])
+  @@index([tradingDate, accountSlot, isOpen])
 }
 
 // ============================================================================
@@ -579,9 +593,10 @@ model CapitalConfiguration {
 
 model DailyCapitalSnapshot {
   id                String         @id @default(cuid())
-  tradingDayId      String         @unique
+  accountSlot       Int            @default(1)
+  tradingDayId      String
   tradingDay        TradingDays    @relation(fields: [tradingDayId], references: [id], onDelete: Cascade)
-  tradingDate       String         @unique // YYYY-MM-DD in Asia/Kolkata
+  tradingDate       String         // YYYY-MM-DD in Asia/Kolkata
   startingCapital   Decimal        @db.Decimal(18, 4)
   availableFunds    Decimal        @db.Decimal(18, 4)
   existingExposure  Decimal        @default(0) @db.Decimal(18, 4)
@@ -594,6 +609,7 @@ model DailyCapitalSnapshot {
   createdAt         DateTime       @default(now())
   updatedAt         DateTime       @updatedAt
 
+  @@unique([tradingDate, accountSlot])
   @@index([tradingDate])
 }
 
@@ -665,6 +681,7 @@ model DailyTradeRecord {
 
 model CapitalAllocationAudit {
   id                String                     @id @default(cuid())
+  accountSlot       Int                        @default(1)
   tradingDate       String                     // YYYY-MM-DD in Asia/Kolkata
   allocationMode    AllocationMode
   startingCapital   Decimal                    @db.Decimal(18, 4)
@@ -682,6 +699,7 @@ model CapitalAllocationAudit {
   rejectionReason   String?
   createdAt         DateTime                   @default(now())
 
+  @@index([tradingDate, accountSlot, createdAt])
   @@index([tradingDate, createdAt])
 }
 
@@ -707,6 +725,7 @@ model MultiStrikeConfiguration {
 
 model MultiStrikeExecutionAudit {
   id                       String     @id @default(cuid())
+  accountSlot              Int        @default(1)
   executionGroupId         String     @unique
   tradingDate              String     // YYYY-MM-DD in Asia/Kolkata
   signalId                 String?

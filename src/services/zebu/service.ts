@@ -13,7 +13,13 @@ import { logger } from '../../utils/logger.js';
 import { getNext0600IstUtc } from '../../utils/time.js';
 import { IBrokerClient, ZebuApiError, ZebuAuthFlowMode, ZebuConnectionState } from './types.js';
 
+export type AccountSlot = 1 | 2 | 3 | 4;
+export const ACCOUNT_SLOTS: readonly AccountSlot[] = [1, 2, 3, 4];
+
 export interface SaveBrokerCredentialsInput {
+  accountSlot?: AccountSlot;
+  accountLabel?: string;
+  executionEnabled?: boolean;
   clientId: string;
   vendorCode?: string;
   imei?: string;
@@ -24,6 +30,9 @@ export interface SaveBrokerCredentialsInput {
 
 export interface SaveBrokerCredentialsResult {
   saved: boolean;
+  accountSlot: number;
+  accountLabel: string;
+  executionEnabled: boolean;
   clientIdMasked: string;
   hasStoredCredentials: boolean;
   totpMode: string;
@@ -31,6 +40,7 @@ export interface SaveBrokerCredentialsResult {
 }
 
 export interface ConnectZebuOAuthInput {
+  accountSlot?: AccountSlot;
   clientId: string;
   oauthClientId: string; // e.g. Z56004_U
   apiSecret: string;
@@ -38,6 +48,7 @@ export interface ConnectZebuOAuthInput {
 }
 
 export interface ConnectZebuInput {
+  accountSlot?: AccountSlot;
   clientId: string;
   password: string;
   apiKey: string;
@@ -50,6 +61,7 @@ export interface ConnectZebuInput {
 
 export interface VerifiedZebuSession {
   sessionId: string;
+  accountSlot: number;
   clientId: string;
   accountId: string;
   brokerName: string;
@@ -69,6 +81,9 @@ export interface VerifiedZebuSession {
 }
 
 export interface PublicZebuStatus {
+  accountSlot?: number;
+  accountLabel?: string;
+  executionEnabled?: boolean;
   connectionStatus: ZebuConnectionState;
   hasStoredCredentials: boolean;
   clientIdMasked: string | null;
@@ -86,8 +101,39 @@ export interface PublicZebuStatus {
 
 export class ZebuAccountService {
   private activeSessionCache: VerifiedZebuSession | null = null;
+  public readonly accountSlot: number;
+  private accountLabel: string;
+  private executionEnabled = true;
 
-  constructor(private readonly client: IBrokerClient) {}
+  constructor(
+    private readonly client: IBrokerClient,
+    accountSlot: number = 1,
+    accountLabel?: string
+  ) {
+    this.accountSlot = accountSlot;
+    this.accountLabel = accountLabel ?? `Account ${accountSlot}`;
+  }
+
+  public getClient(): IBrokerClient {
+    return this.client;
+  }
+
+  public getAccountLabel(): string {
+    return this.accountLabel;
+  }
+
+  public isExecutionEnabled(): boolean {
+    return this.executionEnabled;
+  }
+
+  public async setExecutionEnabled(enabled: boolean): Promise<PublicZebuStatus> {
+    this.executionEnabled = enabled;
+    await prisma.brokerCredentials.updateMany({
+      where: { accountSlot: this.accountSlot },
+      data: { executionEnabled: enabled },
+    });
+    return this.getPublicStatus();
+  }
 
   private extractLimitBreakdown(limits: {
     stat: 'Ok' | 'Not_Ok';
@@ -106,7 +152,7 @@ export class ZebuAccountService {
   }
 
   /**
-   * Saves or partially updates AES-encrypted credentials for the main Zebu MYNT account.
+   * Saves or partially updates AES-encrypted credentials for this account slot (1..4).
    * Never overwrites existing encrypted fields when omitted on a partial update, and
    * only stores encryptedTotpSecret when a Base32 secret (not a 6-digit OTP) is provided.
    */
@@ -116,13 +162,22 @@ export class ZebuAccountService {
       throw new Error('Client ID is required.');
     }
 
-    const existing = await prisma.brokerCredentials.findUnique({ where: { clientId } });
+    const clientConflict = await prisma.brokerCredentials.findUnique({ where: { clientId } });
+    if (clientConflict && clientConflict.accountSlot !== this.accountSlot) {
+      throw new Error(`Client ID ${maskSensitive(clientId)} is already configured on Account ${clientConflict.accountSlot}.`);
+    }
+
+    const existing = await prisma.brokerCredentials.findUnique({ where: { accountSlot: this.accountSlot } });
     const rawTotp = input.totpSecret?.trim();
     if (rawTotp && !isBase32TotpSecret(rawTotp)) {
       throw new Error('TOTP secret must be a valid Base32 key, not a 6-digit one-time OTP.');
     }
 
     const imei = input.imei?.trim() || existing?.imei || 'abc1234';
+    const nextLabel = input.accountLabel?.trim() || existing?.accountLabel || this.accountLabel;
+    const nextEnabled = input.executionEnabled ?? existing?.executionEnabled ?? this.executionEnabled;
+    this.accountLabel = nextLabel;
+    this.executionEnabled = nextEnabled;
 
     if (!existing) {
       if (!input.password?.trim() || !input.apiKey?.trim() || !input.vendorCode?.trim()) {
@@ -130,6 +185,9 @@ export class ZebuAccountService {
       }
       const created = await prisma.brokerCredentials.create({
         data: {
+          accountSlot: this.accountSlot,
+          accountLabel: nextLabel,
+          executionEnabled: nextEnabled,
           brokerName: 'ZEBU_MYNT',
           clientId,
           encryptedPassword: encryptSecret(input.password),
@@ -141,9 +199,12 @@ export class ZebuAccountService {
           isActive: true,
         },
       });
-      logger.info({ clientId: maskSensitive(clientId) }, 'Saved new encrypted broker credentials');
+      logger.info({ accountSlot: this.accountSlot, clientId: maskSensitive(clientId) }, 'Saved new encrypted broker credentials');
       return {
         saved: true,
+        accountSlot: this.accountSlot,
+        accountLabel: created.accountLabel,
+        executionEnabled: created.executionEnabled,
         clientIdMasked: maskSensitive(clientId),
         hasStoredCredentials: true,
         totpMode: created.totpMode,
@@ -162,6 +223,9 @@ export class ZebuAccountService {
     const updated = await prisma.brokerCredentials.update({
       where: { id: existing.id },
       data: {
+        clientId,
+        accountLabel: nextLabel,
+        executionEnabled: nextEnabled,
         encryptedPassword,
         encryptedApiKey,
         encryptedVendorCode,
@@ -172,9 +236,12 @@ export class ZebuAccountService {
       },
     });
 
-    logger.info({ clientId: maskSensitive(clientId) }, 'Updated encrypted broker credentials (partial-safe)');
+    logger.info({ accountSlot: this.accountSlot, clientId: maskSensitive(clientId) }, 'Updated encrypted broker credentials (partial-safe)');
     return {
       saved: true,
+      accountSlot: this.accountSlot,
+      accountLabel: updated.accountLabel,
+      executionEnabled: updated.executionEnabled,
       clientIdMasked: maskSensitive(clientId),
       hasStoredCredentials: true,
       totpMode: updated.totpMode,
@@ -187,7 +254,7 @@ export class ZebuAccountService {
    */
   async hasAutoLoginCredentials(): Promise<boolean> {
     const cred = await prisma.brokerCredentials.findFirst({
-      where: { isActive: true, totpMode: 'SECRET', encryptedTotpSecret: { not: null } },
+      where: { accountSlot: this.accountSlot, isActive: true, executionEnabled: true, totpMode: 'SECRET', encryptedTotpSecret: { not: null } },
       select: { id: true },
     });
     return Boolean(cred);
@@ -198,16 +265,17 @@ export class ZebuAccountService {
    */
   async autoLoginFromSavedCredentials(triggerReason = 'SCHEDULED'): Promise<PublicZebuStatus> {
     const cred = await prisma.brokerCredentials.findFirst({
-      where: { isActive: true, totpMode: 'SECRET', encryptedTotpSecret: { not: null } },
+      where: { accountSlot: this.accountSlot, isActive: true, totpMode: 'SECRET', encryptedTotpSecret: { not: null } },
       orderBy: { updatedAt: 'desc' },
     });
 
     if (!cred || !cred.encryptedTotpSecret) {
-      throw new Error('No active saved broker credentials with a Base32 TOTP secret found in PostgreSQL.');
+      throw new Error(`No active saved broker credentials with a Base32 TOTP secret found in PostgreSQL for Account ${this.accountSlot}.`);
     }
 
-    logger.info({ clientId: maskSensitive(cred.clientId), triggerReason }, 'Executing Zebu QuickAuth from encrypted credentials');
+    logger.info({ accountSlot: this.accountSlot, clientId: maskSensitive(cred.clientId), triggerReason }, 'Executing Zebu QuickAuth from encrypted credentials');
     return this.connect({
+      accountSlot: this.accountSlot as AccountSlot,
       clientId: cred.clientId,
       password: decryptSecret(cred.encryptedPassword),
       apiKey: decryptSecret(cred.encryptedApiKey),
@@ -280,16 +348,26 @@ export class ZebuAccountService {
       logger.warn({ err }, 'Could not fetch Zebu limits during connect; continuing with null margin');
     }
 
+    // Ensure this clientId isn't claimed by a different slot
+    const clientConflict = await prisma.brokerCredentials.findUnique({ where: { clientId } });
+    if (clientConflict && clientConflict.accountSlot !== this.accountSlot) {
+      throw new Error(`Client ID ${maskSensitive(clientId)} is already assigned to Account ${clientConflict.accountSlot}.`);
+    }
+
     // Store encrypted credentials at rest (preserving existing encryptedTotpSecret when in MANUAL_OTP update)
-    const existingCred = await prisma.brokerCredentials.findUnique({ where: { clientId } });
+    const existingCred = await prisma.brokerCredentials.findUnique({ where: { accountSlot: this.accountSlot } });
     const nextEncryptedTotp =
       input.totpMode === 'SECRET' && input.totpSecret
         ? encryptSecret(input.totpSecret.trim())
         : existingCred?.encryptedTotpSecret ?? null;
 
+    this.client.setAuthMode?.('LEGACY_NOREN');
     const credential = await prisma.brokerCredentials.upsert({
-      where: { clientId },
+      where: { accountSlot: this.accountSlot },
       create: {
+        accountSlot: this.accountSlot,
+        accountLabel: this.accountLabel,
+        executionEnabled: this.executionEnabled,
         brokerName,
         clientId,
         encryptedPassword: encryptSecret(input.password),
@@ -301,6 +379,7 @@ export class ZebuAccountService {
         isActive: true,
       },
       update: {
+        clientId,
         brokerName,
         encryptedPassword: encryptSecret(input.password),
         encryptedApiKey: encryptSecret(input.apiKey.trim()),
@@ -311,10 +390,12 @@ export class ZebuAccountService {
         isActive: true,
       },
     });
+    this.accountLabel = credential.accountLabel;
+    this.executionEnabled = credential.executionEnabled;
 
-    // Deactivate older sessions
+    // Deactivate older sessions ONLY for this slot
     await prisma.brokerSessions.updateMany({
-      where: { clientId, isActive: true },
+      where: { accountSlot: this.accountSlot, isActive: true },
       data: { isActive: false, connectionStatus: 'DISCONNECTED' },
     });
 
@@ -324,6 +405,7 @@ export class ZebuAccountService {
 
     const dbSession = await prisma.brokerSessions.create({
       data: {
+        accountSlot: this.accountSlot,
         credentialId: credential.id,
         clientId,
         accountId,
@@ -347,6 +429,7 @@ export class ZebuAccountService {
 
     this.activeSessionCache = {
       sessionId: dbSession.id,
+      accountSlot: this.accountSlot,
       clientId,
       accountId,
       brokerName,
@@ -424,9 +507,18 @@ export class ZebuAccountService {
       logger.warn({ err }, 'Could not fetch Zebu limits during OAuth connect; continuing with null margin');
     }
 
+    const clientConflict = await prisma.brokerCredentials.findUnique({ where: { clientId } });
+    if (clientConflict && clientConflict.accountSlot !== this.accountSlot) {
+      throw new Error(`Client ID ${maskSensitive(clientId)} is already assigned to Account ${clientConflict.accountSlot}.`);
+    }
+
+    const existingOauthCred = await prisma.brokerCredentials.findUnique({ where: { accountSlot: this.accountSlot } });
     const credential = await prisma.brokerCredentials.upsert({
-      where: { clientId },
+      where: { accountSlot: this.accountSlot },
       create: {
+        accountSlot: this.accountSlot,
+        accountLabel: this.accountLabel,
+        executionEnabled: this.executionEnabled,
         brokerName,
         clientId,
         encryptedPassword: encryptSecret('OAUTH_MANAGED'),
@@ -438,6 +530,7 @@ export class ZebuAccountService {
         isActive: true,
       },
       update: {
+        clientId,
         brokerName,
         encryptedApiKey: encryptSecret(apiSecret),
         encryptedVendorCode: encryptSecret(oauthClientId),
@@ -445,15 +538,18 @@ export class ZebuAccountService {
         isActive: true,
       },
     });
+    this.accountLabel = credential.accountLabel ?? existingOauthCred?.accountLabel ?? this.accountLabel;
+    this.executionEnabled = credential.executionEnabled;
 
     await prisma.brokerSessions.updateMany({
-      where: { clientId, isActive: true },
+      where: { accountSlot: this.accountSlot, isActive: true },
       data: { isActive: false, connectionStatus: 'DISCONNECTED' },
     });
 
     const now = new Date();
     const dbSession = await prisma.brokerSessions.create({
       data: {
+        accountSlot: this.accountSlot,
         credentialId: credential.id,
         clientId,
         accountId,
@@ -471,6 +567,7 @@ export class ZebuAccountService {
 
     this.activeSessionCache = {
       sessionId: dbSession.id,
+      accountSlot: this.accountSlot,
       clientId,
       accountId,
       brokerName,
@@ -484,7 +581,7 @@ export class ZebuAccountService {
       lastVerifiedAt: now,
     };
 
-    logger.info({ clientId: maskSensitive(clientId), authMode: 'OAUTH_BEARER', enabledExchanges }, 'Zebu OAuth session connected and verified');
+    logger.info({ accountSlot: this.accountSlot, clientId: maskSensitive(clientId), authMode: 'OAUTH_BEARER', enabledExchanges }, 'Zebu OAuth session connected and verified');
     return this.getPublicStatus();
   }
 
@@ -493,8 +590,16 @@ export class ZebuAccountService {
    * on startup or re-authenticate automatically if a stored TOTP secret is available.
    */
   async restoreOrReauthenticate(): Promise<VerifiedZebuSession | null> {
+    const existingCred = await prisma.brokerCredentials.findUnique({
+      where: { accountSlot: this.accountSlot },
+    });
+    if (existingCred) {
+      this.accountLabel = existingCred.accountLabel;
+      this.executionEnabled = existingCred.executionEnabled;
+    }
+
     const existing = await prisma.brokerSessions.findFirst({
-      where: { isActive: true },
+      where: { accountSlot: this.accountSlot, isActive: true },
       orderBy: { authenticatedAt: 'desc' },
       include: { credential: true },
     });
@@ -529,6 +634,7 @@ export class ZebuAccountService {
             });
             this.activeSessionCache = {
               sessionId: existing.id,
+              accountSlot: this.accountSlot,
               clientId: existing.clientId,
               accountId: existing.accountId,
               brokerName: existing.brokerName,
@@ -559,6 +665,7 @@ export class ZebuAccountService {
             logger.warn({ err }, 'Transient error verifying Zebu session on startup; restoring cached session cleanly');
             this.activeSessionCache = {
               sessionId: existing.id,
+              accountSlot: this.accountSlot,
               clientId: existing.clientId,
               accountId: existing.accountId,
               brokerName: existing.brokerName,
@@ -582,10 +689,10 @@ export class ZebuAccountService {
       }
     }
 
-    // Try automatic reauthentication only if stored credentials have a TOTP secret
+    // Try automatic reauthentication only if stored credentials for this slot have a TOTP secret
     try {
       const cred = await prisma.brokerCredentials.findFirst({
-        where: { isActive: true, totpMode: 'SECRET', encryptedTotpSecret: { not: null } },
+        where: { accountSlot: this.accountSlot, isActive: true, totpMode: 'SECRET', encryptedTotpSecret: { not: null } },
         orderBy: { updatedAt: 'desc' },
       });
       if (cred?.encryptedTotpSecret) {
@@ -612,7 +719,7 @@ export class ZebuAccountService {
 
   async disconnect(): Promise<PublicZebuStatus> {
     await prisma.brokerSessions.updateMany({
-      where: { isActive: true },
+      where: { accountSlot: this.accountSlot, isActive: true },
       data: { isActive: false, connectionStatus: 'DISCONNECTED' },
     });
     this.activeSessionCache = null;
@@ -633,6 +740,7 @@ export class ZebuAccountService {
     const session = this.getActiveSession();
     if (!session) return null;
     try {
+      this.client.setAuthMode?.(session.authMode);
       const limits = await this.client.getLimits(session.clientId, session.accountId, session.sessionToken);
       const marginData = this.extractLimitBreakdown(limits);
       if (marginData) {
@@ -666,13 +774,20 @@ export class ZebuAccountService {
 
   async getPublicStatus(): Promise<PublicZebuStatus> {
     const cred = await prisma.brokerCredentials.findFirst({
-      where: { isActive: true },
+      where: { accountSlot: this.accountSlot, isActive: true },
       orderBy: { updatedAt: 'desc' },
     });
+    if (cred) {
+      this.accountLabel = cred.accountLabel;
+      this.executionEnabled = cred.executionEnabled;
+    }
 
     const session = this.activeSessionCache;
     if (session && session.connectionStatus === 'CONNECTED') {
       return {
+        accountSlot: this.accountSlot,
+        accountLabel: this.accountLabel,
+        executionEnabled: this.executionEnabled,
         connectionStatus: 'CONNECTED',
         hasStoredCredentials: Boolean(cred),
         clientIdMasked: maskSensitive(session.clientId),
@@ -690,6 +805,7 @@ export class ZebuAccountService {
     }
 
     const latestDbSession = await prisma.brokerSessions.findFirst({
+      where: { accountSlot: this.accountSlot },
       orderBy: { updatedAt: 'desc' },
     });
 
@@ -699,6 +815,9 @@ export class ZebuAccountService {
         : 'DISCONNECTED';
 
     return {
+      accountSlot: this.accountSlot,
+      accountLabel: this.accountLabel,
+      executionEnabled: this.executionEnabled,
       connectionStatus: status,
       hasStoredCredentials: Boolean(cred),
       clientIdMasked: cred ? maskSensitive(cred.clientId) : null,

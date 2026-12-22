@@ -27,6 +27,20 @@ export class MarketDataService extends EventEmitter {
         this.instrumentMaster = instrumentMaster;
         this.wireWebSocketEvents();
     }
+    getMarketSessionInfo() {
+        if ('getMarketDataSession' in this.zebuAccount) {
+            const info = this.zebuAccount.getMarketDataSession();
+            if (info) {
+                this.brokerClient.setAuthMode?.(info.session.authMode);
+            }
+            return info;
+        }
+        const s = this.zebuAccount.getActiveSession();
+        if (!s)
+            return null;
+        this.brokerClient.setAuthMode?.(s.authMode);
+        return { session: s, client: this.brokerClient, accountSlot: 1 };
+    }
     wireWebSocketEvents() {
         this.zebuWs.on('connected', () => {
             void auditLogger.log('SUCCESS', 'MARKET', 'Zebu market-data WebSocket connected');
@@ -130,11 +144,12 @@ export class MarketDataService extends EventEmitter {
         if (existing && Date.now() - existing.timestamp.getTime() < 5000 && existing.ltp.gt(0)) {
             return existing;
         }
-        const session = this.zebuAccount.getActiveSession();
-        if (!session)
+        const info = this.getMarketSessionInfo();
+        if (!info)
             return existing ?? null;
+        const { session, client } = info;
         try {
-            const q = await this.brokerClient.getQuotes(session.clientId, exchange, token, session.sessionToken);
+            const q = await client.getQuotes(session.clientId, exchange, token, session.sessionToken);
             if (q.stat === 'Ok' && q.lp && Number(q.lp) > 0) {
                 const meta = contract ??
                     this.instrumentMaster.getCachedContracts().find((c) => c.exchange === exchange && c.token === token);
@@ -224,10 +239,11 @@ export class MarketDataService extends EventEmitter {
      * 4. Refreshes BFO SENSEX weekly option chain & subscribes to ATM parity pair
      */
     async startLiveMarketData() {
-        const session = this.zebuAccount.getActiveSession();
-        if (!session) {
+        const info = this.getMarketSessionInfo();
+        if (!info) {
             throw new Error('Cannot start live market data without an authenticated Zebu session.');
         }
+        const { session, client } = info;
         this.zebuWs.connect({
             uid: session.clientId,
             actid: session.accountId,
@@ -239,7 +255,7 @@ export class MarketDataService extends EventEmitter {
         try {
             const idx = await this.instrumentMaster.discoverSensexIndex(session.clientId, session.sessionToken);
             this.zebuWs.subscribe(idx.exchange, idx.token);
-            const quote = await this.brokerClient.getQuotes(session.clientId, idx.exchange, idx.token, session.sessionToken);
+            const quote = await client.getQuotes(session.clientId, idx.exchange, idx.token, session.sessionToken);
             if (quote.stat === 'Ok' && quote.lp) {
                 spot = Number(quote.lp);
                 this.handleTick({
@@ -264,13 +280,13 @@ export class MarketDataService extends EventEmitter {
         // 2. If BSE cash spot was unavailable, derive spot from BFO SENSEX futures or public BSE SENSEX feed
         if (spot <= 0) {
             try {
-                const bfoSearch = await this.brokerClient.searchScrip(session.clientId, 'BFO', 'SENSEX', session.sessionToken);
+                const bfoSearch = await client.searchScrip(session.clientId, 'BFO', 'SENSEX', session.sessionToken);
                 const fut = bfoSearch.values?.find((v) => v.exch === 'BFO' &&
                     v.tsym.toUpperCase().startsWith('SENSEX') &&
                     !v.tsym.toUpperCase().startsWith('SENSEX50') &&
                     (v.optt === 'XX' || !v.optt || v.tsym.includes('FUT')));
                 if (fut) {
-                    const futQuote = await this.brokerClient.getQuotes(session.clientId, 'BFO', fut.token, session.sessionToken);
+                    const futQuote = await client.getQuotes(session.clientId, 'BFO', fut.token, session.sessionToken);
                     if (futQuote.stat === 'Ok' && futQuote.lp && Number(futQuote.lp) > 0) {
                         spot = Number(futQuote.lp);
                     }
@@ -552,8 +568,9 @@ export class MarketDataService extends EventEmitter {
             memCandles = this.candleBuilder.getCandles(seriesType);
         }
         if (memCandles.length === 0 && seriesType === 'ACTUAL_SENSEX') {
-            const session = this.zebuAccount.getActiveSession();
-            if (session) {
+            const info = this.getMarketSessionInfo();
+            if (info) {
+                const { session } = info;
                 try {
                     const idx = this.instrumentMaster.getSensexIndex() ??
                         (await this.instrumentMaster.discoverSensexIndex(session.clientId, session.sessionToken));
@@ -574,9 +591,10 @@ export class MarketDataService extends EventEmitter {
      * NEVER uses the current login-time live LTP after 09:15:10 IST.
      */
     async fetchOfficial0915OpeningReference(today) {
-        const session = this.zebuAccount.getActiveSession();
-        if (!session)
+        const info = this.getMarketSessionInfo();
+        if (!info)
             return null;
+        const { session, client } = info;
         const open0915Sec = Math.floor(istToUtcDate(today, '09:15', 0).getTime() / 1000);
         const windowEndSec = open0915Sec + 180; // 09:15..09:18 window to ensure 09:15 bar is returned
         // 1. Determine actual SENSEX 09:15 open (to pick the exact 09:15 ATM strike even on late login)
@@ -584,7 +602,7 @@ export class MarketDataService extends EventEmitter {
         const idx = this.instrumentMaster.getSensexIndex();
         if (idx) {
             try {
-                const idxBars = await this.brokerClient.getTPSeries(session.clientId, idx.exchange, idx.token, open0915Sec, windowEndSec, '1', session.sessionToken);
+                const idxBars = await client.getTPSeries(session.clientId, idx.exchange, idx.token, open0915Sec, windowEndSec, '1', session.sessionToken);
                 const bar0915 = idxBars
                     .filter((b) => b.ssboe && b.into && Number(b.ssboe) >= open0915Sec && Number(b.ssboe) < open0915Sec + 60)
                     .sort((a, b) => Number(a.ssboe) - Number(b.ssboe))[0];
@@ -642,8 +660,8 @@ export class MarketDataService extends EventEmitter {
         if (ce && pe) {
             try {
                 const [ceBars, peBars] = await Promise.all([
-                    this.brokerClient.getTPSeries(session.clientId, ce.exchange, ce.token, open0915Sec, windowEndSec, '1', session.sessionToken),
-                    this.brokerClient.getTPSeries(session.clientId, pe.exchange, pe.token, open0915Sec, windowEndSec, '1', session.sessionToken),
+                    client.getTPSeries(session.clientId, ce.exchange, ce.token, open0915Sec, windowEndSec, '1', session.sessionToken),
+                    client.getTPSeries(session.clientId, pe.exchange, pe.token, open0915Sec, windowEndSec, '1', session.sessionToken),
                 ]);
                 const ce0915 = ceBars
                     .filter((b) => b.ssboe && b.into && Number(b.ssboe) >= open0915Sec && Number(b.ssboe) < open0915Sec + 60)

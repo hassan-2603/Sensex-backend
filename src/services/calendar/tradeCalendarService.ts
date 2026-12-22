@@ -271,9 +271,25 @@ export class TradeCalendarService {
       const otherDisplay = new Decimal(0);
 
       const tradeStatus: CalendarTradeStatus = aggNetPnl.gte(0) ? 'PROFIT' : 'LOSS';
-      const capSnap = await tx.dailyCapitalSnapshot.findUnique({ where: { tradingDate: params.tradingDate } });
-      const allocated = capSnap ? new Decimal(capSnap.allocatedCapital.toString()) : null;
-      const starting = capSnap ? new Decimal(capSnap.startingCapital.toString()) : null;
+      const capSnaps =
+        typeof tx.dailyCapitalSnapshot?.findMany === 'function'
+          ? await tx.dailyCapitalSnapshot.findMany({ where: { tradingDate: params.tradingDate } })
+          : (() => [])();
+      const fallbackCapSnap =
+        capSnaps.length === 0 && typeof tx.dailyCapitalSnapshot?.findUnique === 'function'
+          ? await (tx.dailyCapitalSnapshot.findUnique as (args: unknown) => Promise<(typeof capSnaps)[number] | null>)({
+              where: { tradingDate: params.tradingDate },
+            })
+          : null;
+      const effectiveCapSnaps = capSnaps.length > 0 ? capSnaps : fallbackCapSnap ? [fallbackCapSnap] : [];
+      const allocated =
+        effectiveCapSnaps.length > 0
+          ? effectiveCapSnaps.reduce((s, c) => s.plus(new Decimal(c.allocatedCapital.toString())), new Decimal(0))
+          : null;
+      const starting =
+        effectiveCapSnaps.length > 0
+          ? effectiveCapSnaps.reduce((s, c) => s.plus(new Decimal(c.startingCapital.toString())), new Decimal(0))
+          : null;
 
       const returnOnAllocatedPct =
         allocated && allocated.gt(0) ? aggNetPnl.div(allocated).mul(100).toDecimalPlaces(4) : null;
@@ -399,7 +415,7 @@ export class TradeCalendarService {
     const tradingDay = await prisma.tradingDays.findUnique({
       where: { tradingDate },
       include: {
-        capitalSnapshot: true,
+        capitalSnapshots: { orderBy: { accountSlot: 'asc' } },
         tradeCalendar: true,
         dailyTradeRecord: true,
         signals: { orderBy: { detectedAt: 'asc' }, take: 1, include: { selectedContract: true } },
@@ -408,7 +424,20 @@ export class TradeCalendarService {
 
     if (!tradingDay) return null;
 
-    const cap = tradingDay.capitalSnapshot;
+    const caps = tradingDay.capitalSnapshots ?? [];
+    const cap = caps[0] ?? null;
+    const sumCapField = (pick: (c: (typeof caps)[number]) => { toString(): string } | null | undefined) => {
+      if (caps.length === 0) return null;
+      return caps.reduce((acc, c) => {
+        const v = pick(c);
+        return v ? acc.plus(new Decimal(v.toString())) : acc;
+      }, new Decimal(0));
+    };
+    const totalStartingCap = sumCapField((c) => c.startingCapital);
+    const totalAvailStart = sumCapField((c) => c.availableFunds);
+    const totalAllocatedCap = sumCapField((c) => c.allocatedCapital);
+    const totalActualCommitted = sumCapField((c) => c.actualCapitalUsed);
+    const totalRemainingCap = sumCapField((c) => c.remainingCapital);
     const cal = tradingDay.tradeCalendar;
     const rec = tradingDay.dailyTradeRecord;
     const sig = tradingDay.signals[0] ?? null;
@@ -426,8 +455,8 @@ export class TradeCalendarService {
       summary: {
         numberOfTrades: filledLots > 0 ? 1 : 0,
         totalLotsTraded: filledLots,
-        capitalAllocated: fmt(cap?.allocatedCapital),
-        actualCapitalUsed: fmt(cap?.actualCapitalUsed),
+        capitalAllocated: fmt(totalAllocatedCap),
+        actualCapitalUsed: fmt(totalActualCommitted),
         grossPnl: fmt(rec?.grossPnl, '0.00')!,
         totalCharges: fmt(rec?.totalCharges, '0.00')!,
         netPnl: fmt(rec?.netPnl ?? cal?.netPnl, '0.00')!,
@@ -436,13 +465,13 @@ export class TradeCalendarService {
       },
       accountInfo: {
         tradingDate,
-        startingCapital: fmt(cap?.startingCapital),
-        availableFundsAtStart: fmt(cap?.availableFunds),
+        startingCapital: fmt(totalStartingCap),
+        availableFundsAtStart: fmt(totalAvailStart),
         allocationMode: cap?.allocationMode ?? null,
         capitalPercentage: fmt(cap?.capitalPercentage),
-        allocatedCapital: fmt(cap?.allocatedCapital),
-        actualFundsCommitted: fmt(cap?.actualCapitalUsed),
-        remainingUnallocatedCapital: fmt(cap?.remainingCapital),
+        allocatedCapital: fmt(totalAllocatedCap),
+        actualFundsCommitted: fmt(totalActualCommitted),
+        remainingUnallocatedCapital: fmt(totalRemainingCap),
       },
       strategyInfo: {
         strategyName: 'SENSEX Momentum Options',

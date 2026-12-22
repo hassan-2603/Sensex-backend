@@ -64,16 +64,20 @@ export function createExecutionRouter(
   router.post('/positions/close', async (req, res) => {
     try {
       const positionId = req.body?.positionId as string | undefined;
-      let targetId = positionId;
-      if (!targetId) {
-        const openPos = await prisma.positions.findFirst({ where: { isOpen: true }, orderBy: { openedAt: 'desc' } });
-        targetId = openPos?.id;
-      }
-      if (!targetId) {
-        res.status(404).json({ error: 'No open strategy position found to close.' });
+      if (positionId) {
+        const closed = await engine.closePosition(positionId, 'MANUAL_CLOSE');
+        res.json({ closed, snapshot: await engine.getSnapshot() });
         return;
       }
-      const closed = await engine.closePosition(targetId, 'MANUAL_CLOSE');
+
+      const closed = await engine.closeAllOpenPositions('MANUAL_CLOSE');
+      if (!closed) {
+        const anyOpen = await prisma.positions.findFirst({ where: { isOpen: true } });
+        if (!anyOpen) {
+          res.status(404).json({ error: 'No open strategy position found to close.' });
+          return;
+        }
+      }
       res.json({ closed, snapshot: await engine.getSnapshot() });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to close position' });

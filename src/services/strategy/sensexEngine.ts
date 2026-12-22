@@ -37,7 +37,8 @@ import {
   splitByFreezeQuantity,
 } from '../multistrike/multiStrikeEngine.js';
 import { MultiStrikeService } from '../multistrike/multiStrikeService.js';
-import { ZebuAccountService } from '../zebu/service.js';
+import { ZebuAccountManager } from '../zebu/accountManager.js';
+import { VerifiedZebuSession, ZebuAccountService } from '../zebu/service.js';
 import { computeTriggerLevels, evaluateCompletedCandleSignal, TriggerLevels } from './signalEvaluator.js';
 import { computeInitialStopLossState, evaluateOptionPremiumTick, OptionStopLossState } from './stopLossEngine.js';
 
@@ -67,6 +68,8 @@ export interface StrategyRuntimeSnapshot {
   } | null;
   activePosition: {
     id: string;
+    accountSlot: number;
+    accountClientId: string | null;
     tradingSymbol: string;
     exchange: string;
     token: string;
@@ -87,6 +90,8 @@ export interface StrategyRuntimeSnapshot {
   } | null;
   activePositions: Array<{
     id: string;
+    accountSlot: number;
+    accountClientId: string | null;
     tradingSymbol: string;
     exchange: string;
     token: string;
@@ -114,6 +119,7 @@ export interface StrategyRuntimeSnapshot {
  */
 export class SensexStrategyEngine extends EventEmitter {
   private readonly lock = new ExecutionLock();
+  private readonly accountLocks = new Map<number, ExecutionLock>();
   private loopTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
   private lastEvaluatedCandleMs: number | null = null;
@@ -132,11 +138,14 @@ export class SensexStrategyEngine extends EventEmitter {
   private lastAutoLoginSlotKey: string | null = null;
   private autoLoginPendingForDate: string | null = null;
   private autoLoginInFlight = false;
+  private readonly autoLoginPendingBySlot = new Map<number, string | null>();
+  private readonly lastAutoLoginSlotKeyBySlot = new Map<number, string>();
+  private readonly autoLoginInFlightBySlot = new Set<number>();
   private lastMarginRefreshSlotKey: string | null = null;
   private lastMarketOpenSyncDate: string | null = null;
 
   constructor(
-    private readonly zebuAccount: ZebuAccountService,
+    private readonly zebuAccount: ZebuAccountManager | ZebuAccountService,
     private readonly marketData: MarketDataService,
     private readonly orderEngine: OrderExecutionEngine,
     private readonly reconciliation: ReconciliationService,
@@ -162,6 +171,7 @@ export class SensexStrategyEngine extends EventEmitter {
       const posRow = await prisma.positions.findUnique({ where: { id: synced.positionId } });
       if (!this.isManualSlOverrideActive(posRow?.tradingDate)) {
         await this.orderEngine.ensureBrokerStopLossCoverage({
+          accountSlot: synced.accountSlot ?? posRow?.accountSlot ?? 1,
           tradingMode: synced.tradingMode,
           tradingDayId: posRow?.tradingDayId,
           tradingDate: posRow?.tradingDate,
@@ -192,15 +202,46 @@ export class SensexStrategyEngine extends EventEmitter {
     });
 
     // ATM-Leader Multi-Strike Rule: when MYNT exchange-side SL-LMT closes a leg on BSE,
-    // close that leg in DB, and ONLY if it was the ATM strike, immediately exit all remaining open sibling legs.
+    // close that leg in DB, and ONLY if it was the ATM strike, immediately exit remaining sibling legs IN THAT ACCOUNT ONLY.
     this.reconciliation.setOnPositionClosedByBrokerSl(async (info) => {
       const closedPos = await prisma.positions.findUnique({ where: { id: info.positionId } });
+      const accountSlot = info.accountSlot ?? closedPos?.accountSlot ?? 1;
       const wasAtm = closedPos ? await this.isAtmPosition(closedPos) : false;
       await this.closePosition(info.positionId, info.exitReason, info.brokerSellAvgPrice ?? undefined);
       if (wasAtm && !this.isManualSlOverrideActive(info.tradingDate)) {
-        await this.closeRemainingSiblingPositions(info.tradingDate, info.positionId, info.exitReason, info.tradingSymbol);
+        await this.closeRemainingSiblingPositions(
+          info.tradingDate,
+          info.positionId,
+          info.exitReason,
+          info.tradingSymbol,
+          accountSlot
+        );
       }
     });
+  }
+
+  private isAccountManager(): boolean {
+    return 'getAllAccounts' in this.zebuAccount;
+  }
+
+  private getAllAccountServices(): ZebuAccountService[] {
+    return 'getAllAccounts' in this.zebuAccount ? this.zebuAccount.getAllAccounts() : [this.zebuAccount];
+  }
+
+  private hasAnyActiveBrokerSession(): boolean {
+    if ('hasAnyActiveSession' in this.zebuAccount) {
+      return this.zebuAccount.hasAnyActiveSession();
+    }
+    return Boolean(this.zebuAccount.getActiveSession());
+  }
+
+  private getAccountLock(accountSlot: number): ExecutionLock {
+    let lock = this.accountLocks.get(accountSlot);
+    if (!lock) {
+      lock = new ExecutionLock();
+      this.accountLocks.set(accountSlot, lock);
+    }
+    return lock;
   }
 
   private isManualSlOverrideActive(tradingDate?: string | null): boolean {
@@ -231,9 +272,17 @@ export class SensexStrategyEngine extends EventEmitter {
   async start(): Promise<void> {
     await this.ensureConfigAndTodayState();
 
-    // Restore broker session and reconcile before enabling monitoring
-    const restoredSession = await this.zebuAccount.restoreOrReauthenticate();
-    if (restoredSession) {
+    // Restore broker sessions across all configured accounts (1..4) in parallel before enabling monitoring
+    let hasRestoredSession = false;
+    if ('restoreOrReauthenticateAll' in this.zebuAccount) {
+      const restored = await this.zebuAccount.restoreOrReauthenticateAll();
+      hasRestoredSession = restored.length > 0;
+    } else {
+      const restoredSession = await this.zebuAccount.restoreOrReauthenticate();
+      hasRestoredSession = Boolean(restoredSession);
+    }
+
+    if (hasRestoredSession) {
       try {
         await this.marketData.startLiveMarketData();
       } catch (err) {
@@ -244,7 +293,7 @@ export class SensexStrategyEngine extends EventEmitter {
         );
       }
     }
-    const recon = await this.reconciliation.reconcile(getIstDateString(this.clock.now()));
+    await this.reconciliation.reconcile(getIstDateString(this.clock.now()));
 
     const openPositionsAtStartup = await prisma.positions.findMany({ where: { isOpen: true } });
     for (const pos of openPositionsAtStartup) {
@@ -253,7 +302,7 @@ export class SensexStrategyEngine extends EventEmitter {
       await auditLogger.log(
         'INFO',
         'SYSTEM',
-        `Restored open position ${pos.tradingSymbol} qty=${pos.openQuantity}, activeSL=₹${pos.activeStopLoss.toString()}, breakeven=${pos.breakevenActivated}`
+        `[ACC ${pos.accountSlot ?? 1}] Restored open position ${pos.tradingSymbol} qty=${pos.openQuantity}, activeSL=₹${pos.activeStopLoss.toString()}, breakeven=${pos.breakevenActivated}`
       );
     }
 
@@ -349,6 +398,7 @@ export class SensexStrategyEngine extends EventEmitter {
    */
   public clearPendingAutoLogin(): void {
     this.autoLoginPendingForDate = null;
+    this.autoLoginPendingBySlot.clear();
   }
 
   public getSchedulerState() {
@@ -362,41 +412,52 @@ export class SensexStrategyEngine extends EventEmitter {
 
   private async emitZebuStatusSnapshot(): Promise<void> {
     try {
-      const status = await this.zebuAccount.getPublicStatus();
+      const status =
+        'getAggregatedPublicStatus' in this.zebuAccount
+          ? await this.zebuAccount.getAggregatedPublicStatus()
+          : await this.zebuAccount.getPublicStatus();
       this.emit('zebu_status', status);
     } catch {
       // non-fatal
     }
   }
 
-  private async executeScheduledAutoLogin(triggerLabel: string, tradingDate: string): Promise<void> {
-    if (this.autoLoginInFlight) return;
-    this.autoLoginInFlight = true;
+  private async executeScheduledAutoLoginForAccount(
+    acc: ZebuAccountService,
+    triggerLabel: string,
+    tradingDate: string
+  ): Promise<boolean> {
+    const slot = acc.accountSlot ?? 1;
+    if (this.autoLoginInFlightBySlot.has(slot)) return false;
+    this.autoLoginInFlightBySlot.add(slot);
+    if (slot === 1) this.autoLoginInFlight = true;
     try {
-      const status = await this.zebuAccount.autoLoginFromSavedCredentials(triggerLabel);
-      this.autoLoginPendingForDate = null;
+      const status = await acc.autoLoginFromSavedCredentials(triggerLabel);
+      this.autoLoginPendingBySlot.set(slot, null);
+      if (slot === 1) this.autoLoginPendingForDate = null;
       await auditLogger.log(
         'SUCCESS',
         'AUTO_LOGIN',
-        `Zebu MYNT auto-login succeeded (${triggerLabel}) | Margin ₹${status.availableMargin ?? '—'}`,
-        { clientIdMasked: status.clientIdMasked, triggerLabel },
+        `[ACC ${slot}] Zebu MYNT auto-login succeeded (${triggerLabel}) | Margin ₹${status.availableMargin ?? '—'}`,
+        { accountSlot: slot, clientIdMasked: status.clientIdMasked, triggerLabel },
         tradingDate
       );
 
-      // Connect/reconnect NorenWSTP, subscribe index/option feeds, and run TPSeries backfill
+      // Connect/reconnect shared NorenWSTP & subscribe feeds when not connected yet
       try {
-        await this.marketData.startLiveMarketData();
+        if (!this.marketData.getMarketStatus?.()?.connected) {
+          await this.marketData.startLiveMarketData();
+        }
       } catch (mdErr) {
         await auditLogger.log(
           'WARNING',
           'MARKET',
-          `Auto-login succeeded, but market-data/TPSeries sync warning: ${mdErr instanceof Error ? mdErr.message : String(mdErr)}`,
-          undefined,
+          `[ACC ${slot}] Auto-login succeeded, but market-data/TPSeries sync warning: ${mdErr instanceof Error ? mdErr.message : String(mdErr)}`,
+          { accountSlot: slot },
           tradingDate
         );
       }
 
-      // Ensure any active open option positions are subscribed on the fresh WebSocket
       const openPositions = await prisma.positions.findMany({ where: { isOpen: true } });
       for (const pos of openPositions) {
         this.marketData.addActivePositionToken(pos.token);
@@ -405,22 +466,25 @@ export class SensexStrategyEngine extends EventEmitter {
 
       await this.emitZebuStatusSnapshot();
       await this.emitStateSnapshot();
+      return true;
     } catch (err) {
       const emsg = err instanceof Error ? err.message : String(err);
       await auditLogger.log(
         'ERROR',
         'AUTO_LOGIN',
-        `Zebu auto-login failed (${triggerLabel}): ${emsg}`,
-        { triggerLabel },
+        `[ACC ${slot}] Zebu auto-login failed (${triggerLabel}): ${emsg}`,
+        { accountSlot: slot, triggerLabel },
         tradingDate
       );
+      return false;
     } finally {
-      this.autoLoginInFlight = false;
+      this.autoLoginInFlightBySlot.delete(slot);
+      if (slot === 1) this.autoLoginInFlight = false;
     }
   }
 
   /**
-   * Executes Monday-Friday scheduled Zebu broker tasks on the 1-second IST clock:
+   * Executes Monday-Friday scheduled Zebu broker tasks on the 1-second IST clock across ALL 4 accounts in parallel:
    * 1. Primary auto-login at 08:45 AM IST (only when QuickAuth TOTP credentials are configured and not already connected)
    * 2. Every-5-minute failure retry loop from 08:50 to 15:55 IST when primary login failed
    * 3. Auto /Limits margin refresh & WS broadcast every 5 minutes (08:50-15:25 IST, sec >= 10)
@@ -429,54 +493,73 @@ export class SensexStrategyEngine extends EventEmitter {
   async runBrokerScheduleTick(now: Date = this.clock.now(), today: string = getIstDateString(now), ist: IstParts = getIstParts(now)): Promise<void> {
     if (isWeekendIst(now)) return;
 
+    const accounts = this.getAllAccountServices();
     const isPrimaryMorningSlot = ist.hour === 8 && ist.minute === 45;
 
     if (isPrimaryMorningSlot) {
       const slotKey = `${today}:${ist.hhmm}`;
-      if (this.lastAutoLoginSlotKey !== slotKey && !this.autoLoginInFlight) {
-        this.lastAutoLoginSlotKey = slotKey;
-        if (this.zebuAccount.getActiveSession()) {
-          this.autoLoginPendingForDate = null;
-        } else {
-          const canAutoLogin = (await this.zebuAccount.hasAutoLoginCredentials?.()) ?? true;
-          if (canAutoLogin) {
-            this.autoLoginPendingForDate = today;
-            await this.executeScheduledAutoLogin('IST_08:45', today);
-            return;
+      await Promise.allSettled(
+        accounts.map(async (acc) => {
+          const s = acc.accountSlot ?? 1;
+          if (this.lastAutoLoginSlotKeyBySlot.get(s) === slotKey || this.autoLoginInFlightBySlot.has(s)) return;
+          this.lastAutoLoginSlotKeyBySlot.set(s, slotKey);
+          if (s === 1) this.lastAutoLoginSlotKey = slotKey;
+
+          if (acc.getActiveSession()) {
+            this.autoLoginPendingBySlot.set(s, null);
+            if (s === 1) this.autoLoginPendingForDate = null;
+          } else {
+            const canAutoLogin = (await acc.hasAutoLoginCredentials?.()) ?? true;
+            if (canAutoLogin) {
+              this.autoLoginPendingBySlot.set(s, today);
+              if (s === 1) this.autoLoginPendingForDate = today;
+              await this.executeScheduledAutoLoginForAccount(acc, 'IST_08:45', today);
+            }
           }
-        }
-      }
+        })
+      );
+      return;
     }
 
-    // 5-minute retry loop only when today's scheduled 08:45 login failed (never after manual disconnect)
-    if (this.autoLoginPendingForDate === today && !this.autoLoginInFlight) {
-      if (this.zebuAccount.getActiveSession()) {
-        this.autoLoginPendingForDate = null;
-      } else {
-        const inMorningRetryWindow =
-          ist.minutesSinceMidnight >= 8 * 60 + 50 && ist.minutesSinceMidnight <= 15 * 60 + 55;
-
-        if (inMorningRetryWindow && ist.minute % 5 === 0) {
-          const retrySlot = `${today}:${ist.hhmm}`;
-          if (this.lastAutoLoginSlotKey !== retrySlot) {
-            this.lastAutoLoginSlotKey = retrySlot;
-            await this.executeScheduledAutoLogin(`IST_RETRY_${ist.hhmm}`, today);
+    // 5-minute retry loop only for accounts where today's scheduled 08:45 login failed (never after manual disconnect)
+    const inMorningRetryWindow =
+      ist.minutesSinceMidnight >= 8 * 60 + 50 && ist.minutesSinceMidnight <= 15 * 60 + 55;
+    if (inMorningRetryWindow && ist.minute % 5 === 0) {
+      const retrySlot = `${today}:${ist.hhmm}`;
+      let didAnyRetry = false;
+      await Promise.allSettled(
+        accounts.map(async (acc) => {
+          const s = acc.accountSlot ?? 1;
+          if (this.autoLoginPendingBySlot.get(s) !== today || this.autoLoginInFlightBySlot.has(s)) return;
+          if (acc.getActiveSession()) {
+            this.autoLoginPendingBySlot.set(s, null);
+            if (s === 1) this.autoLoginPendingForDate = null;
             return;
           }
-        }
-      }
+          if (this.lastAutoLoginSlotKeyBySlot.get(s) !== retrySlot) {
+            this.lastAutoLoginSlotKeyBySlot.set(s, retrySlot);
+            if (s === 1) this.lastAutoLoginSlotKey = retrySlot;
+            didAnyRetry = true;
+            await this.executeScheduledAutoLoginForAccount(acc, `IST_RETRY_${ist.hhmm}`, today);
+          }
+        })
+      );
+      if (didAnyRetry) return;
     }
 
-    // Auto margin refresh (/Limits) every 5 min between 08:50 and 15:25 IST (second >= 10)
-    const activeSession = this.zebuAccount.getActiveSession();
-    if (activeSession) {
+    // Auto margin refresh (/Limits) every 5 min between 08:50 and 15:25 IST (second >= 10) across all connected accounts
+    if (this.hasAnyActiveBrokerSession()) {
       const inMarginWindow =
         ist.minutesSinceMidnight >= 8 * 60 + 50 && ist.minutesSinceMidnight <= 15 * 60 + 25;
       if (inMarginWindow && ist.minute % 5 === 0 && ist.second >= 10) {
         const marginSlot = `${today}:${ist.hhmm}`;
         if (this.lastMarginRefreshSlotKey !== marginSlot) {
           this.lastMarginRefreshSlotKey = marginSlot;
-          await this.zebuAccount.refreshMargin();
+          if ('refreshAllMargins' in this.zebuAccount) {
+            await this.zebuAccount.refreshAllMargins();
+          } else {
+            await this.zebuAccount.refreshMargin();
+          }
           await this.emitZebuStatusSnapshot();
           await this.emitStateSnapshot();
         }
@@ -536,12 +619,13 @@ export class SensexStrategyEngine extends EventEmitter {
 
     // Update SystemHealth row
     const wsStatus = this.marketData.getMarketStatus();
+    const anyBrokerConnected = this.hasAnyActiveBrokerSession();
     try {
       await prisma.systemHealth.upsert({
         where: { id: 'PRIMARY' },
         create: {
           id: 'PRIMARY',
-          brokerConnected: Boolean(this.zebuAccount.getActiveSession()),
+          brokerConnected: anyBrokerConnected,
           marketWsConnected: wsStatus.connected,
           marketFeedStale: wsStatus.stale,
           reconciliationHealthy: !state.reconciliationRequired,
@@ -550,7 +634,7 @@ export class SensexStrategyEngine extends EventEmitter {
           uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
         },
         update: {
-          brokerConnected: Boolean(this.zebuAccount.getActiveSession()),
+          brokerConnected: anyBrokerConnected,
           marketWsConnected: wsStatus.connected,
           marketFeedStale: wsStatus.stale,
           reconciliationHealthy: !state.reconciliationRequired,
@@ -563,13 +647,16 @@ export class SensexStrategyEngine extends EventEmitter {
       // non-fatal
     }
 
-    // Keep broker session alive (every 5 min) & auto-reconnect Zebu WS if disconnected during market hours
-    const activeSession = this.zebuAccount.getActiveSession();
-    if (activeSession) {
+    // Keep broker sessions alive (every 5 min) & auto-reconnect Zebu WS if disconnected during market hours
+    if (anyBrokerConnected) {
       const nowMs = Date.now();
       if (nowMs - this.lastSessionKeepaliveMs > 300_000) {
         this.lastSessionKeepaliveMs = nowMs;
-        void this.zebuAccount.refreshMargin();
+        if ('refreshAllMargins' in this.zebuAccount) {
+          void this.zebuAccount.refreshAllMargins();
+        } else {
+          void this.zebuAccount.refreshMargin();
+        }
       }
       if (!wsStatus.connected && nowMs - this.lastWsReconnectAttemptMs > 60_000) {
         this.lastWsReconnectAttemptMs = nowMs;
@@ -580,7 +667,7 @@ export class SensexStrategyEngine extends EventEmitter {
     // Fast 5-second reconciliation while any strategy ENTRY BUY order is still OPEN/PENDING on Zebu
     // OR while multiple legs are open (skipped while entryInProgress or any exit is active!)
     if (
-      activeSession &&
+      anyBrokerConnected &&
       !this.entryInProgress &&
       this.exitingPositionIds.size === 0 &&
       Date.now() - this.lastFastEntryReconMs >= 5000
@@ -685,14 +772,33 @@ export class SensexStrategyEngine extends EventEmitter {
       }
     }
 
-    // 2. Mandatory 15:15 IST Final Exit for ALL remaining open strategy positions
+    // 2. Mandatory 15:15 IST Final Exit for ALL remaining open strategy positions across all accounts IN PARALLEL
     if (isAtOrAfterFinalExitTime(now)) {
       const openPositions = await prisma.positions.findMany({ where: { tradingDate: today, isOpen: true } });
+      const bySlot = new Map<number, typeof openPositions>();
       for (const pos of openPositions) {
         if (pos.openQuantity > 0 && !this.exitingPositionIds.has(pos.id)) {
-          await auditLogger.log('WARNING', 'EXIT', `15:15 IST reached; triggering mandatory TIME_EXIT_15_15 for ${pos.tradingSymbol}`, undefined, today);
-          await this.closePosition(pos.id, 'TIME_EXIT_15_15');
+          const s = pos.accountSlot ?? 1;
+          const list = bySlot.get(s) ?? [];
+          list.push(pos);
+          bySlot.set(s, list);
         }
+      }
+      if (bySlot.size > 0) {
+        await Promise.allSettled(
+          Array.from(bySlot.entries()).map(async ([slot, slotPositions]) => {
+            for (const pos of slotPositions) {
+              await auditLogger.log(
+                'WARNING',
+                'EXIT',
+                `[ACC ${slot}] 15:15 IST reached; triggering mandatory TIME_EXIT_15_15 for ${pos.tradingSymbol}`,
+                { accountSlot: slot, positionId: pos.id },
+                today
+              );
+              await this.closePosition(pos.id, 'TIME_EXIT_15_15');
+            }
+          })
+        );
       }
       await this.cancelUnfilledEntryOrdersForDate(today, config.tradingMode);
     }
@@ -841,12 +947,12 @@ export class SensexStrategyEngine extends EventEmitter {
   }
 
   /**
-   * Executes the option BUY order for an accepted signal (or approved LIVE_MANUAL signal).
+   * Executes the option BUY order for an accepted signal (or approved LIVE_MANUAL signal)
+   * across ALL enabled Zebu accounts (Account 1..Account 4) simultaneously in parallel.
    */
   async executeEntryForSignal(signalId: string, contractOverride?: VerifiedOptionContract): Promise<void> {
     this.entryInProgress = true;
     try {
-      await this.lock.withLock(async () => {
       const today = getIstDateString(this.clock.now());
       const [config, state, signal, tradingDay] = await Promise.all([
         prisma.strategyConfigurations.findUnique({ where: { strategyId: 'SENSEX_MOMENTUM_V1' } }),
@@ -859,11 +965,29 @@ export class SensexStrategyEngine extends EventEmitter {
         throw new Error('Missing strategy state or signal for entry execution.');
       }
 
-      // Check if Multi-Strike Capital Distribution is enabled with >1 strike (1-strike uses existing path unchanged)
+      const targetAccounts =
+        'getExecutableAccounts' in this.zebuAccount
+          ? await this.zebuAccount.getExecutableAccounts(config.tradingMode)
+          : [this.zebuAccount];
+
+      if (targetAccounts.length === 0) {
+        await auditLogger.recordRiskEvent(
+          'ENTRY_RISK_BLOCKED',
+          'CRITICAL',
+          'No enabled Zebu accounts available to execute strategy signal.',
+          { signalId },
+          today
+        );
+        await this.updateStatus('DAILY_TRADE_LIMIT_REACHED');
+        return;
+      }
+
+      // Check if Multi-Strike Capital Distribution is enabled with >1 strike
       if (this.multiStrikeService) {
         const msCfg = await this.multiStrikeService.getOrCreateConfig();
         if (msCfg.enabled && msCfg.strikeCount > 1 && isAllowedStrikeCount(msCfg.strikeCount)) {
-          await this.executeMultiStrikeEntry({
+          await this.executeMultiStrikeEntryAcrossAccounts({
+            accounts: targetAccounts,
             today,
             tradingDayId: tradingDay.id,
             signalId: signal.id,
@@ -904,8 +1028,7 @@ export class SensexStrategyEngine extends EventEmitter {
         throw new Error('No verified option contract attached to signal.');
       }
 
-      // Fetch live option quote (uses WS cache if fresh, otherwise fetches synchronously from Zebu GetQuotes
-      // so newly subscribed ATM strike contracts NEVER fail entry due to waiting for the first WS tick)
+      // Fetch shared live option quote once before dispatching parallel account entries
       const optionQuote = await this.marketData.fetchLiveOptionQuote(contract.exchange, contract.token, contract);
       if (!optionQuote || optionQuote.ltp.lte(0)) {
         await auditLogger.recordRiskEvent(
@@ -925,220 +1048,251 @@ export class SensexStrategyEngine extends EventEmitter {
         return;
       }
 
-      // FINAL PRE-ORDER CAPITAL ALLOCATION VALIDATION (refreshes funds, recalculates lots & charges)
-      const allocation = await this.capitalService.evaluateForOrderOrPreview({
-        optionPremium: optionQuote.ltp,
-        lotSize: contract.lotSize,
-        tickSize: contract.tickSize,
-        persistAudit: true,
-        tradingDate: today,
-      });
+      await this.updateStatus('ENTRY_ORDER_PENDING');
 
-      if (!allocation.allowed || allocation.approvedLots <= 0 || allocation.approvedQuantity <= 0) {
-        const blockReason = allocation.rejectionReason ?? 'Capital allocation validation failed.';
-        await auditLogger.recordRiskEvent(
-          'CAPITAL_ALLOCATION_BLOCKED',
-          'CRITICAL',
-          blockReason,
-          {
-            signalId,
-            allocationMode: allocation.allocationMode,
-            validationStatus: allocation.validationStatus,
-            requestedLots: allocation.requestedLots,
-            allocatedCapital: allocation.allocatedCapital.toFixed(2),
-          },
-          today
-        );
-        await this.calendarService.recordNoTradeOrBlockedDay({
-          tradingDate: today,
-          strategyStatus: 'DAILY_TRADE_LIMIT_REACHED',
-          tradeStatus: 'BLOCKED',
-          reason: blockReason,
-          signalDirection: signal.signalType,
-        });
-        await this.updateStatus('DAILY_TRADE_LIMIT_REACHED');
-        return;
-      }
-
-      const session = this.zebuAccount.getActiveSession();
       const wsStatus = this.marketData.getMarketStatus();
       const dailyPerf = await prisma.dailyPerformance.findUnique({ where: { tradingDate: today } });
       const realizedDailyPnl = dailyPerf ? new Decimal(dailyPerf.netPnl.toString()) : new Decimal(0);
 
-      const risk = evaluateEntryRisk({
-        config: {
-          tradingMode: config.tradingMode,
-          parityPolicyConfirmed: config.parityPolicyConfirmed,
-          lotSizeConfirmed: config.lotSizeConfirmed,
-          confirmedLotSize: config.confirmedLotSize,
-          numberOfLots: allocation.approvedLots,
-          maxQuantityLimit: config.maxQuantityLimit,
-          maxDailyLossLimit: new Decimal(config.maxDailyLossLimit.toString()),
-          maxOrderValueLimit: new Decimal(config.maxOrderValueLimit.toString()),
-          newEntriesEnabled: config.newEntriesEnabled,
-          emergencyStopActive: config.emergencyStopActive,
-        },
-        contract,
-        estimatedOptionPrice: optionQuote.ltp,
-        brokerAuthenticated: Boolean(session),
-        bfoEnabled: Boolean(session?.enabledExchanges.includes('BFO')),
-        marketDataHealthy: config.tradingMode === 'PAPER' ? true : wsStatus.connected && !wsStatus.stale,
-        dailyLocked: false, // signal was already locked for today above
-        reconciliationRequired: state.reconciliationRequired,
-        hasOpenPositionOrPendingOrder: Boolean(state.activePositionId),
-        availableMargin: session?.availableMargin ?? null,
-        realizedDailyPnl,
-      });
+      // Dispatch entry across ALL enabled accounts simultaneously in parallel
+      const results = await Promise.allSettled(
+        targetAccounts.map((acc) =>
+          this.getAccountLock(acc.accountSlot ?? 1).withLock(async () => {
+            const slot = acc.accountSlot ?? 1;
+            const existingSlotPos = await prisma.positions.findFirst({
+              where: { tradingDate: today, isOpen: true, accountSlot: slot },
+            });
 
-      if (!risk.allowed) {
-        const blockReason = `Entry order blocked by risk manager: ${risk.reasons.join(' | ')}`;
-        await auditLogger.recordRiskEvent(
-          'ENTRY_RISK_BLOCKED',
-          'WARNING',
-          blockReason,
-          { signalId, contract: contract.tradingSymbol },
-          today
-        );
-        await this.calendarService.recordNoTradeOrBlockedDay({
-          tradingDate: today,
-          strategyStatus: 'DAILY_TRADE_LIMIT_REACHED',
-          tradeStatus: 'BLOCKED',
-          reason: blockReason,
-          signalDirection: signal.signalType,
-        });
-        await this.updateStatus('DAILY_TRADE_LIMIT_REACHED');
-        return;
-      }
+            const allocation = await this.capitalService.evaluateForOrderOrPreview({
+              accountSlot: slot,
+              optionPremium: optionQuote.ltp,
+              lotSize: contract.lotSize,
+              tickSize: contract.tickSize,
+              persistAudit: true,
+              tradingDate: today,
+            });
 
-      await this.updateStatus('ENTRY_ORDER_PENDING');
+            if (!allocation.allowed || allocation.approvedLots <= 0 || allocation.approvedQuantity <= 0) {
+              const blockReason = `[ACC ${slot}] ${allocation.rejectionReason ?? 'Capital allocation validation failed.'}`;
+              await auditLogger.recordRiskEvent(
+                'CAPITAL_ALLOCATION_BLOCKED',
+                'CRITICAL',
+                blockReason,
+                {
+                  accountSlot: slot,
+                  signalId,
+                  allocationMode: allocation.allocationMode,
+                  validationStatus: allocation.validationStatus,
+                  requestedLots: allocation.requestedLots,
+                  allocatedCapital: allocation.allocatedCapital.toFixed(2),
+                },
+                today
+              );
+              return { filled: false, slot, reason: blockReason };
+            }
 
-      // Hard per-unit limit price ceiling guaranteeing total debit + charges <= effectiveSpendingCeiling
-      const maxBudgetForUnits = allocation.effectiveSpendingCeiling.minus(allocation.estimatedCharges);
-      const maxAcceptableUnitPrice = roundToTickSize(
-        maxBudgetForUnits.div(risk.orderQuantity),
-        contract.tickSize,
-        'DOWN'
+            const session = acc.getActiveSession();
+            const risk = evaluateEntryRisk({
+              config: {
+                tradingMode: config.tradingMode,
+                parityPolicyConfirmed: config.parityPolicyConfirmed,
+                lotSizeConfirmed: config.lotSizeConfirmed,
+                confirmedLotSize: config.confirmedLotSize,
+                numberOfLots: allocation.approvedLots,
+                maxQuantityLimit: config.maxQuantityLimit,
+                maxDailyLossLimit: new Decimal(config.maxDailyLossLimit.toString()),
+                maxOrderValueLimit: new Decimal(config.maxOrderValueLimit.toString()),
+                newEntriesEnabled: config.newEntriesEnabled,
+                emergencyStopActive: config.emergencyStopActive,
+              },
+              contract,
+              estimatedOptionPrice: optionQuote.ltp,
+              brokerAuthenticated: Boolean(session),
+              bfoEnabled: Boolean(session?.enabledExchanges.includes('BFO')),
+              marketDataHealthy: config.tradingMode === 'PAPER' ? true : wsStatus.connected && !wsStatus.stale,
+              dailyLocked: false,
+              reconciliationRequired: false,
+              hasOpenPositionOrPendingOrder: Boolean(existingSlotPos),
+              availableMargin: session?.availableMargin ?? null,
+              realizedDailyPnl,
+            });
+
+            if (!risk.allowed) {
+              const blockReason = `[ACC ${slot}] Entry order blocked by risk manager: ${risk.reasons.join(' | ')}`;
+              await auditLogger.recordRiskEvent(
+                'ENTRY_RISK_BLOCKED',
+                'WARNING',
+                blockReason,
+                { accountSlot: slot, signalId, contract: contract.tradingSymbol },
+                today
+              );
+              return { filled: false, slot, reason: blockReason };
+            }
+
+            const maxBudgetForUnits = allocation.effectiveSpendingCeiling.minus(allocation.estimatedCharges);
+            const maxAcceptableUnitPrice = roundToTickSize(
+              maxBudgetForUnits.div(risk.orderQuantity),
+              contract.tickSize,
+              'DOWN'
+            );
+
+            const freezeQty =
+              contract.freezeQty && contract.freezeQty >= contract.lotSize
+                ? contract.freezeQty
+                : DEFAULT_BFO_SENSEX_FREEZE_QTY;
+            const entrySlices = splitByFreezeQuantity(risk.orderQuantity, contract.lotSize, freezeQty);
+
+            let totalFilledQty = 0;
+            let totalPendingQty = 0;
+            let totalWeightedValue = new Decimal(0);
+            let firstInternalOrderId = '';
+            let firstBrokerOrderId: string | null = null;
+            let isSimulatedResult = config.tradingMode === 'PAPER';
+            let lastStatus: string = 'FAILED';
+            let lastRejectionReason: string | undefined;
+
+            for (let cIdx = 0; cIdx < entrySlices.length; cIdx++) {
+              const sliceQty = entrySlices[cIdx];
+              const sliceKey =
+                entrySlices.length === 1
+                  ? `ENTRY_${today}_${signalId}_ACC${slot}`
+                  : `ENTRY_${today}_${signalId}_ACC${slot}_C${cIdx}`;
+
+              const sliceRes = await this.orderEngine.submitAndVerifyOrder({
+                idempotencyKey: sliceKey,
+                accountSlot: slot,
+                tradingDayId: tradingDay.id,
+                tradingDate: today,
+                signalId,
+                tradingMode: config.tradingMode,
+                contract,
+                side: 'BUY',
+                quantity: sliceQty,
+                referenceOptionLtp: optionQuote.ltp,
+                maxAcceptableUnitPrice,
+                productType: config.productType,
+                executionPolicy: config.executionOrderPolicy,
+                marketableLimitBufferPct: new Decimal(config.marketableLimitBufferPct.toString()),
+                purpose: 'ENTRY',
+              });
+
+              if (!firstInternalOrderId) firstInternalOrderId = sliceRes.internalOrderId;
+              if (!firstBrokerOrderId && sliceRes.brokerOrderId) firstBrokerOrderId = sliceRes.brokerOrderId;
+              isSimulatedResult = sliceRes.isSimulated;
+              lastStatus = sliceRes.status;
+              if (sliceRes.rejectionReason) lastRejectionReason = sliceRes.rejectionReason;
+              totalPendingQty += sliceRes.pendingQuantity;
+
+              if (sliceRes.filledQuantity > 0 && sliceRes.averageFillPrice) {
+                totalFilledQty += sliceRes.filledQuantity;
+                totalWeightedValue = totalWeightedValue.plus(
+                  sliceRes.averageFillPrice.mul(sliceRes.filledQuantity)
+                );
+              }
+            }
+
+            const avgFill = totalFilledQty > 0 ? totalWeightedValue.div(totalFilledQty) : null;
+            if (totalFilledQty > 0 && avgFill) {
+              const slState = computeInitialStopLossState(avgFill);
+              const position = await prisma.positions.create({
+                data: {
+                  accountSlot: slot,
+                  accountClientId: session?.clientId ?? null,
+                  tradingDayId: tradingDay.id,
+                  tradingDate: today,
+                  contractId: contract.id ?? null,
+                  tradingMode: config.tradingMode,
+                  isSimulated: isSimulatedResult,
+                  exchange: contract.exchange,
+                  token: contract.token,
+                  tradingSymbol: contract.tradingSymbol,
+                  optionType: contract.optionType,
+                  strike: contract.strike,
+                  expiry: contract.expiryDate,
+                  lotSize: contract.lotSize,
+                  lots: Math.ceil(totalFilledQty / contract.lotSize),
+                  openQuantity: totalFilledQty,
+                  totalEntryQuantity: totalFilledQty,
+                  averageEntryPrice: slState.entryPrice.toFixed(4),
+                  initialStopLoss: slState.initialStopLoss.toFixed(4),
+                  activeStopLoss: slState.activeStopLoss.toFixed(4),
+                  breakevenTriggerPrice: slState.breakevenTriggerPrice.toFixed(4),
+                  breakevenActivated: false,
+                  lastOptionLtp: optionQuote.ltp.toFixed(4),
+                  isOpen: true,
+                },
+              });
+
+              this.marketData.setActivePositionToken(contract.token);
+
+              await this.orderEngine.placeBrokerStopLossOrders({
+                accountSlot: slot,
+                tradingMode: config.tradingMode,
+                tradingDayId: tradingDay.id,
+                tradingDate: today,
+                positionId: position.id,
+                contract,
+                quantity: totalFilledQty,
+                stopLossTriggerPrice: slState.initialStopLoss,
+                productType: config.productType,
+                slBufferPct: new Decimal(config.marketableLimitBufferPct.toString()),
+                label: 'Initial',
+              });
+
+              const actualCommitted = slState.entryPrice.mul(totalFilledQty).plus(allocation.estimatedCharges);
+              await this.capitalService.recordActualCapitalCommitted(today, actualCommitted, slot);
+
+              await auditLogger.log(
+                'SUCCESS',
+                'STOPLOSS',
+                `[ACC ${slot}] Position opened: ${contract.tradingSymbol} qty=${totalFilledQty} @ ₹${slState.entryPrice.toFixed(2)} | Initial SL=₹${slState.initialStopLoss.toFixed(2)} | BE Trigger=₹${slState.breakevenTriggerPrice.toFixed(2)}`,
+                { accountSlot: slot, positionId: position.id, partialFill: totalPendingQty > 0 },
+                today
+              );
+
+              return {
+                filled: true,
+                slot,
+                positionId: position.id,
+                internalOrderId: firstInternalOrderId,
+                brokerOrderId: firstBrokerOrderId,
+                approvedLots: allocation.approvedLots,
+                requestedQty: risk.orderQuantity,
+                filledQty: totalFilledQty,
+                slState,
+              };
+            }
+
+            return {
+              filled: false,
+              slot,
+              reason: lastRejectionReason ?? `Entry order did not fill (status=${lastStatus})`,
+            };
+          })
+        )
       );
 
-      // Split 1-strike BUY quantity by exchange freeze quantity (e.g. 1,000 units for BFO SENSEX)
-      const freezeQty = contract.freezeQty && contract.freezeQty >= contract.lotSize
-        ? contract.freezeQty
-        : DEFAULT_BFO_SENSEX_FREEZE_QTY;
-      const entrySlices = splitByFreezeQuantity(risk.orderQuantity, contract.lotSize, freezeQty);
+      const filledOutcomes = results
+        .filter((r): r is PromiseFulfilledResult<{ filled: true; slot: number; positionId: string; internalOrderId: string; brokerOrderId: string | null; approvedLots: number; requestedQty: number; filledQty: number; slState: ReturnType<typeof computeInitialStopLossState> }> =>
+          r.status === 'fulfilled' && r.value.filled
+        )
+        .map((r) => r.value)
+        .sort((a, b) => a.slot - b.slot);
 
-      let totalFilledQty = 0;
-      let totalPendingQty = 0;
-      let totalWeightedValue = new Decimal(0);
-      let firstInternalOrderId = '';
-      let firstBrokerOrderId: string | null = null;
-      let isSimulatedResult = config.tradingMode === 'PAPER';
-      let lastStatus: string = 'FAILED';
-      let lastRejectionReason: string | undefined;
-
-      for (let cIdx = 0; cIdx < entrySlices.length; cIdx++) {
-        const sliceQty = entrySlices[cIdx];
-        const sliceKey = entrySlices.length === 1
-          ? `ENTRY_${today}_${signalId}`
-          : `ENTRY_${today}_${signalId}_C${cIdx}`;
-
-        const sliceRes = await this.orderEngine.submitAndVerifyOrder({
-          idempotencyKey: sliceKey,
-          tradingDayId: tradingDay.id,
-          tradingDate: today,
-          signalId,
-          tradingMode: config.tradingMode,
-          contract,
-          side: 'BUY',
-          quantity: sliceQty,
-          referenceOptionLtp: optionQuote.ltp,
-          maxAcceptableUnitPrice,
-          productType: config.productType,
-          executionPolicy: config.executionOrderPolicy,
-          marketableLimitBufferPct: new Decimal(config.marketableLimitBufferPct.toString()),
-          purpose: 'ENTRY',
-        });
-
-        if (!firstInternalOrderId) firstInternalOrderId = sliceRes.internalOrderId;
-        if (!firstBrokerOrderId && sliceRes.brokerOrderId) firstBrokerOrderId = sliceRes.brokerOrderId;
-        isSimulatedResult = sliceRes.isSimulated;
-        lastStatus = sliceRes.status;
-        if (sliceRes.rejectionReason) lastRejectionReason = sliceRes.rejectionReason;
-        totalPendingQty += sliceRes.pendingQuantity;
-
-        if (sliceRes.filledQuantity > 0 && sliceRes.averageFillPrice) {
-          totalFilledQty += sliceRes.filledQuantity;
-          totalWeightedValue = totalWeightedValue.plus(sliceRes.averageFillPrice.mul(sliceRes.filledQuantity));
-        }
-      }
-
-      const result = {
-        internalOrderId: firstInternalOrderId,
-        brokerOrderId: firstBrokerOrderId,
-        status: lastStatus,
-        filledQuantity: totalFilledQty,
-        pendingQuantity: totalPendingQty,
-        averageFillPrice: totalFilledQty > 0 ? totalWeightedValue.div(totalFilledQty) : null,
-        isSimulated: isSimulatedResult,
-        rejectionReason: lastRejectionReason,
-      };
-
-      if (result.filledQuantity > 0 && result.averageFillPrice) {
-        // Compute exact 50% SL and 30% breakeven from ACTUAL weighted-average filled premium
-        const slState = computeInitialStopLossState(result.averageFillPrice);
-
-        const position = await prisma.positions.create({
-          data: {
-            tradingDayId: tradingDay.id,
-            tradingDate: today,
-            contractId: contract.id ?? null,
-            tradingMode: config.tradingMode,
-            isSimulated: result.isSimulated,
-            exchange: contract.exchange,
-            token: contract.token,
-            tradingSymbol: contract.tradingSymbol,
-            optionType: contract.optionType,
-            strike: contract.strike,
-            expiry: contract.expiryDate,
-            lotSize: contract.lotSize,
-            lots: Math.ceil(result.filledQuantity / contract.lotSize),
-            openQuantity: result.filledQuantity,
-            totalEntryQuantity: result.filledQuantity,
-            averageEntryPrice: slState.entryPrice.toFixed(4),
-            initialStopLoss: slState.initialStopLoss.toFixed(4),
-            activeStopLoss: slState.activeStopLoss.toFixed(4),
-            breakevenTriggerPrice: slState.breakevenTriggerPrice.toFixed(4),
-            breakevenActivated: false,
-            lastOptionLtp: optionQuote.ltp.toFixed(4),
-            isOpen: true,
-          },
-        });
-
-        this.marketData.setActivePositionToken(contract.token);
-
-        // Immediately place exchange-side Initial SL-LMT order(s) on Zebu MYNT (<= 8 orders/sec)
-        await this.orderEngine.placeBrokerStopLossOrders({
-          tradingMode: config.tradingMode,
-          tradingDayId: tradingDay.id,
-          tradingDate: today,
-          positionId: position.id,
-          contract,
-          quantity: result.filledQuantity,
-          stopLossTriggerPrice: slState.initialStopLoss,
-          productType: config.productType,
-          slBufferPct: new Decimal(config.marketableLimitBufferPct.toString()),
-          label: 'Initial',
-        });
+      if (filledOutcomes.length > 0) {
+        const primary = filledOutcomes[0];
+        const totalReqLots = filledOutcomes.reduce((s, o) => s + o.approvedLots, 0);
+        const totalReqQty = filledOutcomes.reduce((s, o) => s + o.requestedQty, 0);
+        const totalFillQty = filledOutcomes.reduce((s, o) => s + o.filledQty, 0);
 
         await prisma.strategyState.update({
           where: { strategyId: 'SENSEX_MOMENTUM_V1' },
           data: {
-            activePositionId: position.id,
+            activePositionId: primary.positionId,
             status: 'INITIAL_SL_ACTIVE',
           },
         });
 
-        const actualCommitted = slState.entryPrice.mul(result.filledQuantity).plus(allocation.estimatedCharges);
-        await this.capitalService.recordActualCapitalCommitted(today, actualCommitted);
         await this.calendarService.recordEntryExecution({
           tradingDate: today,
           tradingDayId: tradingDay.id,
@@ -1155,39 +1309,33 @@ export class SensexStrategyEngine extends EventEmitter {
             lotSize: contract.lotSize,
           },
           signalDirection: contract.optionType,
-          orderId: result.internalOrderId,
-          brokerOrderId: result.brokerOrderId,
-          requestedLots: allocation.approvedLots,
-          requestedQuantity: risk.orderQuantity,
-          filledLots: Math.floor(result.filledQuantity / contract.lotSize),
-          filledQuantity: result.filledQuantity,
+          orderId: primary.internalOrderId,
+          brokerOrderId: primary.brokerOrderId,
+          requestedLots: totalReqLots,
+          requestedQuantity: totalReqQty,
+          filledLots: Math.floor(totalFillQty / contract.lotSize),
+          filledQuantity: totalFillQty,
           entryPremium: optionQuote.ltp,
-          averageEntryPrice: slState.entryPrice,
+          averageEntryPrice: primary.slState.entryPrice,
           entryTimestamp: this.clock.now(),
-          initialStopLoss: slState.initialStopLoss,
-          breakevenPrice: slState.breakevenTriggerPrice,
+          initialStopLoss: primary.slState.initialStopLoss,
+          breakevenPrice: primary.slState.breakevenTriggerPrice,
         });
-
-        await auditLogger.log(
-          'SUCCESS',
-          'STOPLOSS',
-          `Position opened: ${contract.tradingSymbol} qty=${result.filledQuantity} @ ₹${slState.entryPrice.toFixed(2)} | Initial SL=₹${slState.initialStopLoss.toFixed(2)} | BE Trigger=₹${slState.breakevenTriggerPrice.toFixed(2)}`,
-          { positionId: position.id, partialFill: result.pendingQuantity > 0 },
-          today
-        );
       } else {
+        const firstReason = results
+          .map((r) => (r.status === 'fulfilled' ? r.value.reason : String(r.reason)))
+          .find(Boolean);
         await this.calendarService.recordNoTradeOrBlockedDay({
           tradingDate: today,
           strategyStatus: 'DAILY_TRADE_LIMIT_REACHED',
           tradeStatus: 'BLOCKED',
-          reason: result.rejectionReason ?? `Entry order did not fill (status=${result.status})`,
+          reason: firstReason ?? 'Entry orders did not fill across enabled accounts.',
           signalDirection: signal.signalType,
         });
         await this.updateStatus('DAILY_TRADE_LIMIT_REACHED');
       }
 
       await this.emitStateSnapshot();
-    });
     } finally {
       this.entryInProgress = false;
     }
@@ -1195,10 +1343,10 @@ export class SensexStrategyEngine extends EventEmitter {
 
   /**
    * Executes Multi-Strike Equal-Capital Distribution (2, 3, 5, 7, 9, or 11 strikes)
-   * using live Zebu balance, fresh live option premiums, exact Decimal math, freeze-qty splitting,
-   * and the existing OrderExecutionEngine + StopLossEngine for every filled leg.
+   * concurrently in parallel across all enabled Zebu accounts, using each account's own live margin.
    */
-  private async executeMultiStrikeEntry(params: {
+  private async executeMultiStrikeEntryAcrossAccounts(params: {
+    accounts: ZebuAccountService[];
     today: string;
     tradingDayId: string;
     signalId: string;
@@ -1212,22 +1360,11 @@ export class SensexStrategyEngine extends EventEmitter {
     marketableLimitBufferPct: Decimal;
   }): Promise<void> {
     if (!this.multiStrikeService) return;
-    const executionGroupId = `MS_${params.today}_${params.signalId}`;
 
-    // 1. Retrieve fresh live Zebu available balance (ZERO hardcoded capital)
-    const funds = await this.capitalService.getVerifiedFundsSnapshot();
-    if (!funds.verified || !funds.availableFunds || funds.availableFunds.lte(0)) {
-      const reason = funds.reason ?? 'Multi-strike blocked: live Zebu account balance could not be verified.';
-      await auditLogger.recordRiskEvent('MULTISTRIKE_BLOCKED', 'CRITICAL', reason, { executionGroupId }, params.today);
-      await this.updateStatus('DAILY_TRADE_LIMIT_REACHED');
-      return;
-    }
-
-    // 2. Dynamically select consecutive available strikes (ATM + OTM + ITM) for same direction
     const contracts = this.marketData.instrumentMaster.getCachedContracts();
     const nearestExpiry = selectNearestEligibleWeeklyExpiry(contracts, params.today);
     if (!nearestExpiry) {
-      await auditLogger.recordRiskEvent('MULTISTRIKE_BLOCKED', 'CRITICAL', 'No eligible weekly BFO SENSEX expiry available.', { executionGroupId }, params.today);
+      await auditLogger.recordRiskEvent('MULTISTRIKE_BLOCKED', 'CRITICAL', 'No eligible weekly BFO SENSEX expiry available.', { signalId: params.signalId }, params.today);
       await this.updateStatus('DAILY_TRADE_LIMIT_REACHED');
       return;
     }
@@ -1241,12 +1378,11 @@ export class SensexStrategyEngine extends EventEmitter {
     });
 
     if (!selection.valid) {
-      await auditLogger.recordRiskEvent('MULTISTRIKE_BLOCKED', 'CRITICAL', selection.reason ?? 'Multi-strike contract selection failed.', { executionGroupId }, params.today);
+      await auditLogger.recordRiskEvent('MULTISTRIKE_BLOCKED', 'CRITICAL', selection.reason ?? 'Multi-strike contract selection failed.', { signalId: params.signalId }, params.today);
       await this.updateStatus('DAILY_TRADE_LIMIT_REACHED');
       return;
     }
 
-    // 3. Fetch fresh live option premiums for every selected strike IN PARALLEL (sub-200ms)
     const legInputs = await Promise.all(
       selection.legs.map(async (leg) => {
         this.marketData.subscribeOptionContract(leg.contract);
@@ -1260,7 +1396,67 @@ export class SensexStrategyEngine extends EventEmitter {
       })
     );
 
-    // 4. Calculate exact equal capital per option & whole lots
+    await this.updateStatus('ENTRY_ORDER_PENDING');
+
+    const accountOutcomes = await Promise.allSettled(
+      params.accounts.map((acc) =>
+        this.getAccountLock(acc.accountSlot ?? 1).withLock(() =>
+          this.executeMultiStrikeForSingleAccount(acc, selection, legInputs, params)
+        )
+      )
+    );
+
+    const anyPrimary = accountOutcomes
+      .filter((r): r is PromiseFulfilledResult<{ primaryPositionId: string | null; slot: number }> => r.status === 'fulfilled')
+      .map((r) => r.value)
+      .filter((v) => Boolean(v.primaryPositionId))
+      .sort((a, b) => a.slot - b.slot)[0];
+
+    if (anyPrimary?.primaryPositionId) {
+      await prisma.strategyState.update({
+        where: { strategyId: 'SENSEX_MOMENTUM_V1' },
+        data: { activePositionId: anyPrimary.primaryPositionId, status: 'INITIAL_SL_ACTIVE' },
+      });
+    } else {
+      await this.updateStatus('DAILY_TRADE_LIMIT_REACHED');
+    }
+
+    await this.emitStateSnapshot();
+  }
+
+  private async executeMultiStrikeForSingleAccount(
+    acc: ZebuAccountService,
+    selection: ReturnType<typeof selectMultiStrikeContracts>,
+    legInputs: Array<{
+      leg: ReturnType<typeof selectMultiStrikeContracts>['legs'][number];
+      livePremium: Decimal | null;
+      quoteTimestamp: Date | null;
+      freezeQuantity?: number;
+    }>,
+    params: {
+      today: string;
+      tradingDayId: string;
+      signalId: string;
+      direction: OptionType;
+      strikeCount: AllowedStrikeCount;
+      capitalPercentage: Decimal;
+      tradingMode: TradingMode;
+      productType: string;
+      executionOrderPolicy: 'MARKETABLE_LIMIT_WITH_MARKET_FALLBACK' | 'MARKET_ONLY' | 'LIMIT_ONLY';
+      marketableLimitBufferPct: Decimal;
+    }
+  ): Promise<{ primaryPositionId: string | null; slot: number }> {
+    const slot = acc.accountSlot ?? 1;
+    const executionGroupId = `MS_${params.today}_${params.signalId}_ACC${slot}`;
+    const session = acc.getActiveSession();
+
+    const funds = await this.capitalService.getVerifiedFundsSnapshot(slot);
+    if (!funds.verified || !funds.availableFunds || funds.availableFunds.lte(0)) {
+      const reason = funds.reason ?? `[ACC ${slot}] Multi-strike blocked: live Zebu account balance could not be verified.`;
+      await auditLogger.recordRiskEvent('MULTISTRIKE_BLOCKED', 'CRITICAL', reason, { accountSlot: slot, executionGroupId }, params.today);
+      return { primaryPositionId: null, slot };
+    }
+
     const allocation = calculateMultiStrikeAllocation({
       accountBalance: funds.availableFunds,
       capitalPercentage: params.capitalPercentage,
@@ -1269,7 +1465,8 @@ export class SensexStrategyEngine extends EventEmitter {
     });
 
     if (!allocation.allowed) {
-      await this.multiStrikeService.recordExecutionAudit({
+      await this.multiStrikeService!.recordExecutionAudit({
+        accountSlot: slot,
         executionGroupId,
         tradingDate: params.today,
         signalId: params.signalId,
@@ -1278,13 +1475,12 @@ export class SensexStrategyEngine extends EventEmitter {
         status: 'BLOCKED',
         failureReason: allocation.reason,
       });
-      await auditLogger.recordRiskEvent('MULTISTRIKE_BLOCKED', 'CRITICAL', allocation.reason ?? 'Multi-strike allocation blocked.', { executionGroupId }, params.today);
-      await this.updateStatus('DAILY_TRADE_LIMIT_REACHED');
-      return;
+      await auditLogger.recordRiskEvent('MULTISTRIKE_BLOCKED', 'CRITICAL', `[ACC ${slot}] ${allocation.reason ?? 'Multi-strike allocation blocked.'}`, { accountSlot: slot, executionGroupId }, params.today);
+      return { primaryPositionId: null, slot };
     }
 
-    await this.updateStatus('ENTRY_ORDER_PENDING');
-    await this.multiStrikeService.recordExecutionAudit({
+    await this.multiStrikeService!.recordExecutionAudit({
+      accountSlot: slot,
       executionGroupId,
       tradingDate: params.today,
       signalId: params.signalId,
@@ -1293,7 +1489,6 @@ export class SensexStrategyEngine extends EventEmitter {
       status: 'VALIDATED',
     });
 
-    // 5. Phase 1: Submit ALL BUY legs back-to-back first so OTM/ITM legs don't wait behind ATM's SL orders
     let filledLegsCount = 0;
     let failedLegsCount = 0;
     let totalActualDeployed = new Decimal(0);
@@ -1320,6 +1515,7 @@ export class SensexStrategyEngine extends EventEmitter {
         const childQty = legAlloc.childOrderQuantities[cIdx];
         const res = await this.orderEngine.submitAndVerifyOrder({
           idempotencyKey: `${executionGroupId}_${contract.token}_C${cIdx}`,
+          accountSlot: slot,
           tradingDayId: params.tradingDayId,
           tradingDate: params.today,
           signalId: params.signalId,
@@ -1350,6 +1546,8 @@ export class SensexStrategyEngine extends EventEmitter {
 
         const pos = await prisma.positions.create({
           data: {
+            accountSlot: slot,
+            accountClientId: session?.clientId ?? null,
             tradingDayId: params.tradingDayId,
             tradingDate: params.today,
             contractId: contract.id ?? null,
@@ -1378,7 +1576,6 @@ export class SensexStrategyEngine extends EventEmitter {
         if (!primaryPositionId) primaryPositionId = pos.id;
         this.marketData.addActivePositionToken(contract.token);
 
-        // Queue MYNT Initial SL-LMT for exact filled qty (full or partial) — placed right after all BUY legs finish
         filledLegsForSl.push({
           positionId: pos.id,
           contract,
@@ -1413,10 +1610,9 @@ export class SensexStrategyEngine extends EventEmitter {
       }
     }
 
-    // 6. Phase 2: Idempotently ensure MYNT Initial SL-LMT covers each leg's exact filled quantity
-    // (using OrderBook-checked delta coverage so concurrent reconciler ticks can never double-place SL slices)
     for (const item of filledLegsForSl) {
       await this.orderEngine.ensureBrokerStopLossCoverage({
+        accountSlot: slot,
         tradingMode: params.tradingMode,
         tradingDayId: params.tradingDayId,
         tradingDate: params.today,
@@ -1436,7 +1632,8 @@ export class SensexStrategyEngine extends EventEmitter {
           ? 'PARTIAL_EXECUTION'
           : 'FAILED';
 
-    await this.multiStrikeService.recordExecutionAudit({
+    await this.multiStrikeService!.recordExecutionAudit({
+      accountSlot: slot,
       executionGroupId,
       tradingDate: params.today,
       signalId: params.signalId,
@@ -1445,9 +1642,9 @@ export class SensexStrategyEngine extends EventEmitter {
       status: finalAuditStatus,
       failureReason:
         finalAuditStatus === 'PARTIAL_EXECUTION'
-          ? `${filledLegsCount}/${allocation.legs.length} legs filled; ${failedLegsCount} leg(s) failed. Filled legs remain SL/BE protected.`
+          ? `[ACC ${slot}] ${filledLegsCount}/${allocation.legs.length} legs filled; ${failedLegsCount} leg(s) failed. Filled legs remain SL/BE protected.`
           : finalAuditStatus === 'FAILED'
-            ? 'All multi-strike legs failed to fill.'
+            ? `[ACC ${slot}] All multi-strike legs failed to fill.`
             : null,
       legExecutionResults,
       totalActualDeployed,
@@ -1457,28 +1654,22 @@ export class SensexStrategyEngine extends EventEmitter {
       await auditLogger.recordRiskEvent(
         'MULTISTRIKE_PARTIAL_EXECUTION',
         'CRITICAL',
-        `Multi-strike partial execution: ${filledLegsCount}/${allocation.legs.length} legs filled. Every filled leg is actively monitored with 50% SL & 30% breakeven.`,
-        { executionGroupId },
+        `[ACC ${slot}] Multi-strike partial execution: ${filledLegsCount}/${allocation.legs.length} legs filled. Every filled leg is actively monitored with 50% SL & 30% breakeven.`,
+        { accountSlot: slot, executionGroupId },
         params.today
       );
     }
 
     if (primaryPositionId) {
-      await this.capitalService.recordActualCapitalCommitted(params.today, totalActualDeployed);
-      await prisma.strategyState.update({
-        where: { strategyId: 'SENSEX_MOMENTUM_V1' },
-        data: { activePositionId: primaryPositionId, status: 'INITIAL_SL_ACTIVE' },
-      });
-    } else {
-      await this.updateStatus('DAILY_TRADE_LIMIT_REACHED');
+      await this.capitalService.recordActualCapitalCommitted(params.today, totalActualDeployed, slot);
     }
 
-    await this.emitStateSnapshot();
+    return { primaryPositionId, slot };
   }
 
   /**
-   * Monitors actual option premium ticks continuously for 50% SL and 30% breakeven protection.
-   * Supports both single-strike and multi-strike open positions.
+   * Monitors actual option premium ticks continuously for 50% SL and 30% breakeven protection
+   * in parallel across ALL open account slots (1..4).
    */
   async onActivePositionOptionTick(sample: OptionQuoteSample): Promise<void> {
     const matchingPositions = await prisma.positions.findMany({
@@ -1486,143 +1677,155 @@ export class SensexStrategyEngine extends EventEmitter {
     });
     if (matchingPositions.length === 0) return;
 
+    const positionsBySlot = new Map<number, typeof matchingPositions>();
     for (const pos of matchingPositions) {
-      if (this.exitingPositionIds.has(pos.id)) continue;
-      if (this.isManualSlOverrideActive(pos.tradingDate)) {
-        await prisma.positions.update({
-          where: { id: pos.id },
-          data: { lastOptionLtp: sample.ltp.toFixed(4) },
-        });
-        if (Date.now() - this.lastPositionEmitMs >= 150) {
-          this.lastPositionEmitMs = Date.now();
-          await this.emitStateSnapshot();
-        }
-        continue;
-      }
-      const slState: OptionStopLossState = {
-        entryPrice: new Decimal(pos.averageEntryPrice.toString()),
-        initialStopLoss: new Decimal(pos.initialStopLoss.toString()),
-        activeStopLoss: new Decimal(pos.activeStopLoss.toString()),
-        breakevenTriggerPrice: new Decimal(pos.breakevenTriggerPrice.toString()),
-        breakevenActivated: pos.breakevenActivated,
-      };
-
-      const evalRes = evaluateOptionPremiumTick(slState, sample.ltp);
-
-      if (evalRes.breakevenJustActivated) {
-        // ATM-LEADER MULTI-STRIKE RULE:
-        // - Every strike follows its own +30% breakeven independently.
-        // - If ATM hits +30% breakeven FIRST, ALL other open legs ALSO move to their own respective breakeven SL.
-        // - If a non-ATM (OTM/ITM) strike hits +30% first, ONLY that strike moves; ATM and other strikes are untouched.
-        const triggeredByAtm = await this.isAtmPosition(pos);
-        const legsToPromote = triggeredByAtm
-          ? (await prisma.positions.findMany({ where: { tradingDate: pos.tradingDate, isOpen: true } })).filter(
-              (leg) => !leg.breakevenActivated
-            )
-          : [pos];
-        const nowTime = this.clock.now();
-
-        await prisma.$transaction([
-          ...legsToPromote.map((leg) => {
-            const legEntry = new Decimal(leg.averageEntryPrice.toString());
-            const legCurrentSl = new Decimal(leg.activeStopLoss.toString());
-            const nextSl = Decimal.max(legCurrentSl, legEntry);
-            return prisma.positions.update({
-              where: { id: leg.id },
-              data: {
-                activeStopLoss: nextSl.toFixed(4),
-                breakevenActivated: true,
-                breakevenActivatedAt: nowTime,
-                ...(leg.id === pos.id ? { lastOptionLtp: sample.ltp.toFixed(4) } : {}),
-              },
-            });
-          }),
-          prisma.strategyState.update({
-            where: { strategyId: 'SENSEX_MOMENTUM_V1' },
-            data: { status: 'BREAKEVEN_ACTIVE' },
-          }),
-        ]);
-
-        await this.calendarService.recordBreakevenActivated(
-          pos.tradingDate,
-          evalRes.nextState.activeStopLoss,
-          nowTime
-        );
-        await auditLogger.log(
-          'SUCCESS',
-          'BREAKEVEN',
-          triggeredByAtm
-            ? `ATM Breakeven activated by ${pos.tradingSymbol} (LTP ₹${sample.ltp.toFixed(2)} >= ₹${slState.breakevenTriggerPrice.toFixed(2)}). Moved ALL ${legsToPromote.length} open leg(s) to their respective Entry breakeven SL.`
-            : `Breakeven activated for non-ATM leg ${pos.tradingSymbol} (LTP ₹${sample.ltp.toFixed(2)} >= ₹${slState.breakevenTriggerPrice.toFixed(2)}). SL moved to Entry ₹${evalRes.nextState.activeStopLoss.toFixed(2)} (ATM & other legs unaffected).`,
-          { triggeringPositionId: pos.id, triggeredByAtm, promotedSymbols: legsToPromote.map((l) => l.tradingSymbol) }
-        );
-
-        // Immediately move resting Zebu MYNT SL-LMT order(s) upward to each promoted leg's own Breakeven (Entry price)
-        const cfgForBe = await prisma.strategyConfigurations.findUnique({ where: { strategyId: 'SENSEX_MOMENTUM_V1' } });
-        const cachedContracts = this.marketData.instrumentMaster.getCachedContracts();
-
-        for (const leg of legsToPromote) {
-          const legEntry = new Decimal(leg.averageEntryPrice.toString());
-          const legCurrentSl = new Decimal(leg.activeStopLoss.toString());
-          const nextSl = Decimal.max(legCurrentSl, legEntry);
-          const cachedBeContract = cachedContracts.find((c) => c.token === leg.token && c.exchange === leg.exchange);
-          await this.orderEngine.modifyBrokerStopLossToBreakeven({
-            tradingMode: leg.tradingMode,
-            positionId: leg.id,
-            contract: {
-              id: leg.contractId ?? undefined,
-              underlying: 'SENSEX',
-              exchange: leg.exchange,
-              token: leg.token,
-              tradingSymbol: leg.tradingSymbol,
-              optionType: leg.optionType,
-              strike: leg.strike,
-              expiryDate: leg.expiry,
-              isWeekly: true,
-              lotSize: leg.lotSize,
-              freezeQty: cachedBeContract?.freezeQty ?? DEFAULT_BFO_SENSEX_FREEZE_QTY,
-              tickSize: cachedBeContract?.tickSize ?? new Decimal('0.05'),
-              isEnabled: true,
-              verifiedAt: new Date(),
-            },
-            openQuantity: leg.openQuantity,
-            breakevenPrice: nextSl,
-            productType: cfgForBe?.productType ?? 'M',
-            slBufferPct: cfgForBe ? new Decimal(cfgForBe.marketableLimitBufferPct.toString()) : new Decimal(2),
-          });
-        }
-
-        await this.emitStateSnapshot();
-      } else {
-        await prisma.positions.update({
-          where: { id: pos.id },
-          data: { lastOptionLtp: sample.ltp.toFixed(4) },
-        });
-        if (Date.now() - this.lastPositionEmitMs >= 150) {
-          this.lastPositionEmitMs = Date.now();
-          await this.emitStateSnapshot();
-        }
-      }
-
-      if (evalRes.exitTriggered && evalRes.exitReason) {
-        // ATM-LEADER MULTI-STRIKE EXIT RULE:
-        // - If ATM hits Initial SL (-50%) or Breakeven SL, exit ATM AND immediately exit ALL other open legs.
-        // - If a non-ATM (OTM/ITM) leg hits SL/BE first, exit ONLY that leg; ATM and other legs remain unaffected.
-        const triggeredByAtm = await this.isAtmPosition(pos);
-        await auditLogger.log(
-          'WARNING',
-          'STOPLOSS',
-          triggeredByAtm
-            ? `${evalRes.exitReason} triggered on ATM leg ${pos.tradingSymbol}: option LTP ₹${sample.ltp.toFixed(2)} <= active SL ₹${evalRes.nextState.activeStopLoss.toFixed(2)} (exiting ATM + all other open legs)`
-            : `${evalRes.exitReason} triggered on non-ATM leg ${pos.tradingSymbol}: option LTP ₹${sample.ltp.toFixed(2)} <= active SL ₹${evalRes.nextState.activeStopLoss.toFixed(2)} (exiting this leg only; ATM unaffected)`,
-          { positionId: pos.id, triggeredByAtm }
-        );
-        await this.closePosition(pos.id, evalRes.exitReason, sample.ltp);
-        if (triggeredByAtm) {
-          await this.closeRemainingSiblingPositions(pos.tradingDate, pos.id, evalRes.exitReason, pos.tradingSymbol);
-        }
-      }
+      const slot = pos.accountSlot ?? 1;
+      const arr = positionsBySlot.get(slot) ?? [];
+      arr.push(pos);
+      positionsBySlot.set(slot, arr);
     }
+
+    await Promise.allSettled(
+      Array.from(positionsBySlot.entries()).map(async ([slot, slotPositions]) => {
+        for (const pos of slotPositions) {
+          if (this.exitingPositionIds.has(pos.id)) continue;
+          if (this.isManualSlOverrideActive(pos.tradingDate)) {
+            await prisma.positions.update({
+              where: { id: pos.id },
+              data: { lastOptionLtp: sample.ltp.toFixed(4) },
+            });
+            if (Date.now() - this.lastPositionEmitMs >= 150) {
+              this.lastPositionEmitMs = Date.now();
+              await this.emitStateSnapshot();
+            }
+            continue;
+          }
+          const slState: OptionStopLossState = {
+            entryPrice: new Decimal(pos.averageEntryPrice.toString()),
+            initialStopLoss: new Decimal(pos.initialStopLoss.toString()),
+            activeStopLoss: new Decimal(pos.activeStopLoss.toString()),
+            breakevenTriggerPrice: new Decimal(pos.breakevenTriggerPrice.toString()),
+            breakevenActivated: pos.breakevenActivated,
+          };
+
+          const evalRes = evaluateOptionPremiumTick(slState, sample.ltp);
+
+          if (evalRes.breakevenJustActivated) {
+            const triggeredByAtm = await this.isAtmPosition(pos);
+            const allSameDayOpen = triggeredByAtm
+              ? await prisma.positions.findMany({ where: { tradingDate: pos.tradingDate, isOpen: true } })
+              : [pos];
+            const legsToPromote = triggeredByAtm
+              ? allSameDayOpen.filter((leg) => (leg.accountSlot ?? 1) === slot && !leg.breakevenActivated)
+              : [pos];
+            const nowTime = this.clock.now();
+
+            await prisma.$transaction([
+              ...legsToPromote.map((leg) => {
+                const legEntry = new Decimal(leg.averageEntryPrice.toString());
+                const legCurrentSl = new Decimal(leg.activeStopLoss.toString());
+                const nextSl = Decimal.max(legCurrentSl, legEntry);
+                return prisma.positions.update({
+                  where: { id: leg.id },
+                  data: {
+                    activeStopLoss: nextSl.toFixed(4),
+                    breakevenActivated: true,
+                    breakevenActivatedAt: nowTime,
+                    ...(leg.id === pos.id ? { lastOptionLtp: sample.ltp.toFixed(4) } : {}),
+                  },
+                });
+              }),
+              prisma.strategyState.update({
+                where: { strategyId: 'SENSEX_MOMENTUM_V1' },
+                data: { status: 'BREAKEVEN_ACTIVE' },
+              }),
+            ]);
+
+            await this.calendarService.recordBreakevenActivated(
+              pos.tradingDate,
+              evalRes.nextState.activeStopLoss,
+              nowTime
+            );
+            await auditLogger.log(
+              'SUCCESS',
+              'BREAKEVEN',
+              triggeredByAtm
+                ? `[ACC ${slot}] ATM Breakeven activated by ${pos.tradingSymbol} (LTP ₹${sample.ltp.toFixed(2)} >= ₹${slState.breakevenTriggerPrice.toFixed(2)}). Moved ALL ${legsToPromote.length} open leg(s) in Account ${slot} to Entry breakeven SL.`
+                : `[ACC ${slot}] Breakeven activated for non-ATM leg ${pos.tradingSymbol} (LTP ₹${sample.ltp.toFixed(2)} >= ₹${slState.breakevenTriggerPrice.toFixed(2)}). SL moved to Entry ₹${evalRes.nextState.activeStopLoss.toFixed(2)}.`,
+              { accountSlot: slot, triggeringPositionId: pos.id, triggeredByAtm, promotedSymbols: legsToPromote.map((l) => l.tradingSymbol) }
+            );
+
+            const cfgForBe = await prisma.strategyConfigurations.findUnique({ where: { strategyId: 'SENSEX_MOMENTUM_V1' } });
+            const cachedContracts = this.marketData.instrumentMaster.getCachedContracts();
+
+            for (const leg of legsToPromote) {
+              const legEntry = new Decimal(leg.averageEntryPrice.toString());
+              const legCurrentSl = new Decimal(leg.activeStopLoss.toString());
+              const nextSl = Decimal.max(legCurrentSl, legEntry);
+              const cachedBeContract = cachedContracts.find((c) => c.token === leg.token && c.exchange === leg.exchange);
+              await this.orderEngine.modifyBrokerStopLossToBreakeven({
+                accountSlot: leg.accountSlot ?? slot,
+                tradingMode: leg.tradingMode,
+                positionId: leg.id,
+                contract: {
+                  id: leg.contractId ?? undefined,
+                  underlying: 'SENSEX',
+                  exchange: leg.exchange,
+                  token: leg.token,
+                  tradingSymbol: leg.tradingSymbol,
+                  optionType: leg.optionType,
+                  strike: leg.strike,
+                  expiryDate: leg.expiry,
+                  isWeekly: true,
+                  lotSize: leg.lotSize,
+                  freezeQty: cachedBeContract?.freezeQty ?? DEFAULT_BFO_SENSEX_FREEZE_QTY,
+                  tickSize: cachedBeContract?.tickSize ?? new Decimal('0.05'),
+                  isEnabled: true,
+                  verifiedAt: new Date(),
+                },
+                openQuantity: leg.openQuantity,
+                breakevenPrice: nextSl,
+                productType: cfgForBe?.productType ?? 'M',
+                slBufferPct: cfgForBe ? new Decimal(cfgForBe.marketableLimitBufferPct.toString()) : new Decimal(2),
+              });
+            }
+
+            await this.emitStateSnapshot();
+          } else {
+            await prisma.positions.update({
+              where: { id: pos.id },
+              data: { lastOptionLtp: sample.ltp.toFixed(4) },
+            });
+            if (Date.now() - this.lastPositionEmitMs >= 150) {
+              this.lastPositionEmitMs = Date.now();
+              await this.emitStateSnapshot();
+            }
+          }
+
+          if (evalRes.exitTriggered && evalRes.exitReason) {
+            const triggeredByAtm = await this.isAtmPosition(pos);
+            await auditLogger.log(
+              'WARNING',
+              'STOPLOSS',
+              triggeredByAtm
+                ? `[ACC ${slot}] ${evalRes.exitReason} triggered on ATM leg ${pos.tradingSymbol}: option LTP ₹${sample.ltp.toFixed(2)} <= active SL ₹${evalRes.nextState.activeStopLoss.toFixed(2)} (exiting Account ${slot} open legs)`
+                : `[ACC ${slot}] ${evalRes.exitReason} triggered on non-ATM leg ${pos.tradingSymbol}: option LTP ₹${sample.ltp.toFixed(2)} <= active SL ₹${evalRes.nextState.activeStopLoss.toFixed(2)} (exiting this leg only)`,
+              { accountSlot: slot, positionId: pos.id, triggeredByAtm }
+            );
+            await this.closePosition(pos.id, evalRes.exitReason, sample.ltp);
+            if (triggeredByAtm) {
+              await this.closeRemainingSiblingPositions(
+                pos.tradingDate,
+                pos.id,
+                evalRes.exitReason,
+                pos.tradingSymbol,
+                slot
+              );
+            }
+          }
+        }
+      })
+    );
   }
 
   /**
@@ -1650,9 +1853,10 @@ export class SensexStrategyEngine extends EventEmitter {
     tradingDate: string,
     triggeringPositionId: string,
     reason: ExitReason,
-    triggeringSymbol: string
+    triggeringSymbol: string,
+    accountSlot?: number
   ): Promise<void> {
-    const [siblings, config] = await Promise.all([
+    const [allSiblings, config] = await Promise.all([
       prisma.positions.findMany({
         where: {
           tradingDate,
@@ -1662,32 +1866,35 @@ export class SensexStrategyEngine extends EventEmitter {
       }),
       prisma.strategyConfigurations.findUnique({ where: { strategyId: 'SENSEX_MOMENTUM_V1' } }),
     ]);
+    const siblings =
+      accountSlot !== undefined
+        ? allSiblings.filter((s) => (s.accountSlot ?? 1) === accountSlot)
+        : allSiblings;
     for (const sib of siblings) {
       if (sib.openQuantity <= 0 || this.exitingPositionIds.has(sib.id)) continue;
       await auditLogger.log(
         'WARNING',
         'EXIT',
-        `Linked exit (${reason}) for sibling leg ${sib.tradingSymbol} triggered by ${triggeringSymbol}; cancelling MYNT SL & pending BUY slices and exiting at live market price.`,
-        { positionId: sib.id, triggeringPositionId },
+        `[ACC ${sib.accountSlot ?? 1}] Linked exit (${reason}) for sibling leg ${sib.tradingSymbol} triggered by ${triggeringSymbol}; cancelling MYNT SL & pending BUY slices and exiting at live market price.`,
+        { accountSlot: sib.accountSlot ?? 1, positionId: sib.id, triggeringPositionId },
         tradingDate
       );
       await this.closePosition(sib.id, reason);
     }
 
-    // Also cancel any unfilled OPEN/PENDING ENTRY BUY slices for sibling contracts that had 0 filled units yet
     if (config) {
-      await this.cancelUnfilledEntryOrdersForDate(tradingDate, config.tradingMode, triggeringSymbol);
+      await this.cancelUnfilledEntryOrdersForDate(tradingDate, config.tradingMode, triggeringSymbol, accountSlot);
     }
   }
 
   /**
-   * Cancels any remaining unfilled ENTRY BUY orders on Zebu MYNT for the given trading date
-   * (e.g., a 0%-filled sibling leg when ATM hits SL/Breakeven or at 3:15 PM IST).
+   * Cancels any remaining unfilled ENTRY BUY orders on Zebu MYNT for the given trading date (all accounts or scoped slot).
    */
   private async cancelUnfilledEntryOrdersForDate(
     tradingDate: string,
     tradingMode: TradingMode,
-    excludeSymbol?: string
+    excludeSymbol?: string,
+    accountSlot?: number
   ): Promise<void> {
     if (tradingMode === 'PAPER') return;
     const pendingEntries = await prisma.orders.findMany({
@@ -1698,22 +1905,60 @@ export class SensexStrategyEngine extends EventEmitter {
         transactionType: 'BUY',
         status: { in: ['PENDING', 'OPEN', 'PARTIALLY_FILLED'] },
       },
-      select: { exchange: true, brokerTradingSymbol: true },
+      select: { accountSlot: true, exchange: true, brokerTradingSymbol: true },
     });
-    if (pendingEntries.length === 0) return;
+    const scoped =
+      accountSlot !== undefined
+        ? pendingEntries.filter((r) => (r.accountSlot ?? 1) === accountSlot)
+        : pendingEntries;
+    if (scoped.length === 0) return;
 
     const seen = new Set<string>();
-    for (const row of pendingEntries) {
+    for (const row of scoped) {
       if (excludeSymbol && row.brokerTradingSymbol === excludeSymbol) continue;
-      const key = `${row.exchange}:${row.brokerTradingSymbol}`;
+      const slot = row.accountSlot ?? 1;
+      const key = `${slot}:${row.exchange}:${row.brokerTradingSymbol}`;
       if (seen.has(key)) continue;
       seen.add(key);
       await this.orderEngine.cancelPendingBrokerBuyOrders({
+        accountSlot: slot,
         tradingMode,
         exchange: row.exchange,
         tradingSymbol: row.brokerTradingSymbol,
       });
     }
+  }
+
+  /**
+   * Closes ALL open positions across all 4 accounts concurrently in parallel.
+   */
+  async closeAllOpenPositions(reason: ExitReason = 'MANUAL_CLOSE'): Promise<boolean> {
+    const openPositions = await prisma.positions.findMany({
+      where: { isOpen: true },
+      orderBy: [{ accountSlot: 'asc' }, { openedAt: 'asc' }],
+    });
+    if (openPositions.length === 0) return false;
+
+    const bySlot = new Map<number, typeof openPositions>();
+    for (const p of openPositions) {
+      const s = p.accountSlot ?? 1;
+      const arr = bySlot.get(s) ?? [];
+      arr.push(p);
+      bySlot.set(s, arr);
+    }
+
+    const settled = await Promise.allSettled(
+      Array.from(bySlot.values()).map(async (slotPositions) => {
+        let allClosed = true;
+        for (const p of slotPositions) {
+          const ok = await this.closePosition(p.id, reason);
+          if (!ok) allClosed = false;
+        }
+        return allClosed;
+      })
+    );
+
+    return settled.every((r) => r.status === 'fulfilled' && r.value);
   }
 
   /**
@@ -1725,7 +1970,9 @@ export class SensexStrategyEngine extends EventEmitter {
     this.exitingPositionIds.add(positionId);
 
     try {
-      return await this.lock.withLock(async () => {
+      const posMeta = await prisma.positions.findUnique({ where: { id: positionId }, select: { accountSlot: true } });
+      const lockSlot = posMeta?.accountSlot ?? 1;
+      return await this.getAccountLock(lockSlot).withLock(async () => {
         const today = getIstDateString(this.clock.now());
         const [pos, config] = await Promise.all([
           prisma.positions.findUnique({ where: { id: positionId }, include: { contract: true } }),
@@ -1735,6 +1982,8 @@ export class SensexStrategyEngine extends EventEmitter {
         if (!pos || !pos.isOpen || pos.openQuantity <= 0 || !config) {
           return false;
         }
+
+        const slot = pos.accountSlot ?? 1;
 
         await this.updateStatus('EXIT_ORDER_PENDING');
 
@@ -1778,9 +2027,9 @@ export class SensexStrategyEngine extends EventEmitter {
         };
 
         // STEP 1 (MANDATORY BEFORE ANY EXIT — 3:15 PM, SL, BE, or Manual):
-        // Cancel ALL pending/trigger-pending SELL/SL orders on Zebu MYNT first and verify live netqty
-        // so exit orders NEVER get stuck and an already-triggered MYNT SL NEVER causes a double-sell!
+        // Cancel ALL pending/trigger-pending SELL/SL orders on Zebu MYNT for THIS account slot first and verify live netqty
         const preExit = await this.orderEngine.cancelAllBrokerStopLossOrders({
+          accountSlot: slot,
           tradingMode: pos.tradingMode,
           exchange: pos.exchange,
           tradingSymbol: pos.tradingSymbol,
@@ -1801,8 +2050,8 @@ export class SensexStrategyEngine extends EventEmitter {
           await auditLogger.log(
             'SUCCESS',
             'EXIT',
-            `MYNT exchange-side SL-LMT already closed ${pos.tradingSymbol} (broker netqty=0). Recording verified close @ ₹${brokerExitPrice.toFixed(2)} without placing duplicate SELL.`,
-            { positionId: pos.id, reason },
+            `[ACC ${slot}] MYNT exchange-side SL-LMT already closed ${pos.tradingSymbol} (broker netqty=0). Recording verified close @ ₹${brokerExitPrice.toFixed(2)} without placing duplicate SELL.`,
+            { accountSlot: slot, positionId: pos.id, reason },
             today
           );
         } else {
@@ -1825,6 +2074,7 @@ export class SensexStrategyEngine extends EventEmitter {
 
             const sliceRes = await this.orderEngine.submitAndVerifyOrder({
               idempotencyKey: sliceKey,
+              accountSlot: slot,
               tradingDayId: pos.tradingDayId,
               tradingDate: today,
               tradingMode: pos.tradingMode,
@@ -1881,7 +2131,7 @@ export class SensexStrategyEngine extends EventEmitter {
 
         const liveNetAfterExit =
           pos.tradingMode !== 'PAPER'
-            ? (await this.orderEngine.getLiveBrokerNetQty?.(pos.tradingMode, pos.exchange, pos.tradingSymbol)) ?? null
+            ? (await this.orderEngine.getLiveBrokerNetQty?.(pos.tradingMode, pos.exchange, pos.tradingSymbol, slot)) ?? null
             : null;
         const remainingQty =
           liveNetAfterExit !== null
@@ -1895,6 +2145,7 @@ export class SensexStrategyEngine extends EventEmitter {
         if (remainingQty === 0) {
           if (pos.tradingMode !== 'PAPER') {
             const zebuFinancials = await this.orderEngine.fetchBrokerRealizedLegFinancials({
+              accountSlot: slot,
               tradingMode: pos.tradingMode,
               tradingDate: pos.tradingDate,
               positionId: pos.id,
@@ -2083,7 +2334,7 @@ export class SensexStrategyEngine extends EventEmitter {
     const [state, perf, openPositions] = await Promise.all([
       prisma.strategyState.findUnique({ where: { strategyId: 'SENSEX_MOMENTUM_V1' } }),
       prisma.dailyPerformance.findUnique({ where: { tradingDate: today } }),
-      prisma.positions.findMany({ where: { isOpen: true }, orderBy: [{ openedAt: 'asc' }, { strike: 'desc' }] }),
+      prisma.positions.findMany({ where: { isOpen: true }, orderBy: [{ accountSlot: 'asc' }, { openedAt: 'asc' }, { strike: 'desc' }] }),
     ]);
 
     const activePositions: StrategyRuntimeSnapshot['activePositions'] = openPositions.map((pos) => {
@@ -2094,6 +2345,8 @@ export class SensexStrategyEngine extends EventEmitter {
 
       return {
         id: pos.id,
+        accountSlot: pos.accountSlot ?? 1,
+        accountClientId: pos.accountClientId ?? null,
         tradingSymbol: pos.tradingSymbol,
         exchange: pos.exchange,
         token: pos.token,

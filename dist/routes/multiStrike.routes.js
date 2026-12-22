@@ -14,6 +14,7 @@ const saveMultiStrikeSchema = z.object({
     isConfirmed: z.boolean().optional(),
 });
 const previewMultiStrikeSchema = z.object({
+    accountSlot: z.coerce.number().int().min(1).max(4).optional(),
     strikeCount: z
         .number()
         .int()
@@ -26,9 +27,10 @@ const previewMultiStrikeSchema = z.object({
 });
 export function createMultiStrikeRouter(multiStrikeService) {
     const router = Router();
-    router.get('/config', async (_req, res) => {
+    router.get('/config', async (req, res) => {
         try {
-            const data = await multiStrikeService.computeLivePreview();
+            const slot = req.query.slot ? Number(req.query.slot) : undefined;
+            const data = await multiStrikeService.computeLivePreview({ accountSlot: slot });
             res.json(data);
         }
         catch (err) {

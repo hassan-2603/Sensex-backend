@@ -11,6 +11,7 @@ const saveCapitalSchema = z.object({
     isConfirmed: z.boolean().optional(),
 });
 const previewSchema = z.object({
+    accountSlot: z.coerce.number().int().min(1).max(4).optional(),
     allocationMode: z.enum(['FIXED_LOTS', 'FIXED_PREMIUM']).nullable().optional(),
     capitalPercentage: z.number().nullable().optional(),
     fixedLots: z.number().int().nullable().optional(),
@@ -20,15 +21,25 @@ const previewSchema = z.object({
 });
 export function createCapitalRouter(capitalService, marketData) {
     const router = Router();
-    router.get('/config', async (_req, res) => {
+    router.get('/config', async (req, res) => {
         try {
+            const slot = req.query.slot ? Math.min(4, Math.max(1, Number(req.query.slot))) : 1;
             const config = await capitalService.getOrCreateConfig();
-            const funds = await capitalService.getVerifiedFundsSnapshot();
+            const funds = await capitalService.getVerifiedFundsSnapshot(slot);
             const today = getIstDateString();
-            const snapshot = await prisma.dailyCapitalSnapshot.findUnique({ where: { tradingDate: today } });
+            const [snapshot, allSnapshots] = await Promise.all([
+                prisma.dailyCapitalSnapshot.findUnique({
+                    where: { tradingDate_accountSlot: { tradingDate: today, accountSlot: slot } },
+                }),
+                prisma.dailyCapitalSnapshot.findMany({
+                    where: { tradingDate: today },
+                    orderBy: { accountSlot: 'asc' },
+                }),
+            ]);
             res.json({
                 config,
                 funds: {
+                    accountSlot: slot,
                     verified: funds.verified,
                     startingCapital: funds.startingCapital?.toFixed(2) ?? null,
                     availableFunds: funds.availableFunds?.toFixed(2) ?? null,
@@ -37,6 +48,7 @@ export function createCapitalRouter(capitalService, marketData) {
                     reason: funds.reason ?? null,
                 },
                 todaySnapshot: snapshot,
+                accountSnapshots: allSnapshots,
             });
         }
         catch (err) {
@@ -72,6 +84,7 @@ export function createCapitalRouter(capitalService, marketData) {
             const lotSize = d.lotSize ?? sampleContract?.lotSize ?? 20;
             const optionPremium = d.optionPremium ?? (sampleQuote ? Number(sampleQuote.ltp.toFixed(2)) : null);
             const evaluation = await capitalService.evaluateForOrderOrPreview({
+                accountSlot: d.accountSlot ?? 1,
                 optionPremium,
                 lotSize,
                 tickSize: sampleContract?.tickSize ?? new Decimal('0.05'),

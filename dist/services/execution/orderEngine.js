@@ -30,11 +30,35 @@ function mapBrokerStatus(rawStatus) {
 export class OrderExecutionEngine {
     brokerClient;
     zebuAccount;
-    orderRateLimiter = new BrokerOrderRateLimiter(8, 115, 1000); // Strictly < 10 orders/second
+    rateLimitersBySlot = new Map(); // Strictly < 10 orders/sec PER account
     slLockBySymbol = new Map();
     constructor(brokerClient, zebuAccount) {
         this.brokerClient = brokerClient;
         this.zebuAccount = zebuAccount;
+    }
+    getSlotContext(accountSlot = 1) {
+        if ('getAccount' in this.zebuAccount) {
+            const account = this.zebuAccount.getAccount(accountSlot);
+            const client = account.getClient();
+            const session = account.getActiveSession();
+            if (session) {
+                client.setAuthMode?.(session.authMode);
+            }
+            return { slot: account.accountSlot, account, client, session };
+        }
+        const session = this.zebuAccount.getActiveSession();
+        if (session) {
+            this.brokerClient.setAuthMode?.(session.authMode);
+        }
+        return { slot: accountSlot, account: this.zebuAccount, client: this.brokerClient, session };
+    }
+    async enforceOrderRateLimit(accountSlot = 1) {
+        let limiter = this.rateLimitersBySlot.get(accountSlot);
+        if (!limiter) {
+            limiter = new BrokerOrderRateLimiter(8, 115, 1000);
+            this.rateLimitersBySlot.set(accountSlot, limiter);
+        }
+        await limiter.acquire();
     }
     async withSymbolSlLock(key, fn) {
         const prev = this.slLockBySymbol.get(key) ?? Promise.resolve();
@@ -48,9 +72,6 @@ export class OrderExecutionEngine {
                 this.slLockBySymbol.delete(key);
             }
         }
-    }
-    async enforceOrderRateLimit() {
-        await this.orderRateLimiter.acquire();
     }
     async submitAndVerifyOrder(req) {
         // 1. Idempotency check: if order with this idempotencyKey already exists, return its verified state
@@ -76,10 +97,14 @@ export class OrderExecutionEngine {
         }
         const isSimulated = req.tradingMode === 'PAPER';
         const { priceType, limitPrice } = this.computeOrderPricing(req.side, req.referenceOptionLtp, req.contract.tickSize, req.executionPolicy, req.marketableLimitBufferPct, req.purpose, req.maxAcceptableUnitPrice);
+        const slot = req.accountSlot ?? 1;
+        const slotCtx = this.getSlotContext(slot);
         // 2. Persist initial order record BEFORE calling broker
         const dbOrder = await prisma.orders.create({
             data: {
                 idempotencyKey: req.idempotencyKey,
+                accountSlot: slot,
+                accountClientId: slotCtx.session?.clientId ?? null,
                 strategyId: req.strategyId ?? 'SENSEX_MOMENTUM_V1',
                 tradingDayId: req.tradingDayId,
                 tradingDate: req.tradingDate,
@@ -108,15 +133,16 @@ export class OrderExecutionEngine {
         if (isSimulated) {
             return this.executePaperFill(dbOrder.id, req);
         }
-        // 4. LIVE MODE: Verify active Zebu session
-        const session = this.zebuAccount.getActiveSession();
+        // 4. LIVE MODE: Verify active Zebu session for this specific account slot
+        const { account, client, session } = slotCtx;
         if (!session) {
             await prisma.orders.update({
                 where: { id: dbOrder.id },
-                data: { status: 'FAILED', rejectionReason: 'Zebu session is not authenticated or has expired.' },
+                data: { status: 'FAILED', rejectionReason: `[ACC ${slot}] Zebu session is not authenticated or has expired.` },
             });
-            await auditLogger.log('ERROR', 'ORDER', 'Order blocked: Zebu session expired or disconnected', {
+            await auditLogger.log('ERROR', 'ORDER', `[ACC ${slot}] Order blocked: Zebu session expired or disconnected`, {
                 internalOrderId: dbOrder.id,
+                accountSlot: slot,
             });
             return {
                 internalOrderId: dbOrder.id,
@@ -127,20 +153,22 @@ export class OrderExecutionEngine {
                 pendingQuantity: req.quantity,
                 averageFillPrice: null,
                 isSimulated: false,
-                rejectionReason: 'Zebu session is not authenticated or has expired.',
+                rejectionReason: `[ACC ${slot}] Zebu session is not authenticated or has expired.`,
             };
         }
         const remarksTag = `SX_${dbOrder.id.slice(-12)}`;
         let brokerOrderId = null;
         try {
-            await auditLogger.log('INFO', 'ORDER', `Submitting LIVE ${req.side} order for ${req.contract.tradingSymbol} qty=${req.quantity}`, {
+            await auditLogger.log('INFO', 'ORDER', `[ACC ${slot}] Submitting LIVE ${req.side} order for ${req.contract.tradingSymbol} qty=${req.quantity}`, {
                 internalOrderId: dbOrder.id,
+                accountSlot: slot,
+                clientId: session.clientId,
                 priceType,
                 requestedPrice: limitPrice?.toFixed(2) ?? 'MKT',
                 purpose: req.purpose,
             });
-            await this.enforceOrderRateLimit();
-            const res = await this.brokerClient.placeOrder({
+            await this.enforceOrderRateLimit(slot);
+            const res = await client.placeOrder({
                 uid: session.clientId,
                 actid: session.accountId,
                 exch: req.contract.exchange,
@@ -163,8 +191,9 @@ export class OrderExecutionEngine {
                         rawBrokerResponse: res,
                     },
                 });
-                await auditLogger.log('ERROR', 'ORDER', `Broker rejected order: ${reason}`, {
+                await auditLogger.log('ERROR', 'ORDER', `[ACC ${slot}] Broker rejected order: ${reason}`, {
                     internalOrderId: dbOrder.id,
+                    accountSlot: slot,
                     purpose: req.purpose,
                 });
                 return {
@@ -191,7 +220,7 @@ export class OrderExecutionEngine {
         }
         catch (err) {
             if (err instanceof ZebuApiError && err.code === 'AUTH_EXPIRED') {
-                await this.zebuAccount.markAuthenticationRequired(session.sessionId);
+                await account.markAuthenticationRequired(session.sessionId);
             }
             // CRITICAL: On TIMEOUT or NETWORK error, DO NOT blindly retry!
             // Reconcile broker OrderBook using remarksTag to determine if broker actually accepted it.
@@ -200,8 +229,8 @@ export class OrderExecutionEngine {
                     where: { id: dbOrder.id },
                     data: { status: 'TIMEOUT_RECONCILING', rejectionReason: err.message },
                 });
-                await auditLogger.log('WARNING', 'ORDER', `PlaceOrder ${err.code}; reconciling OrderBook before taking any further action`, { internalOrderId: dbOrder.id, remarksTag });
-                const reconciled = await this.reconcileAfterTimeout(dbOrder.id, session.clientId, session.accountId, session.sessionToken, remarksTag, req.contract.tradingSymbol, req.quantity);
+                await auditLogger.log('WARNING', 'ORDER', `[ACC ${slot}] PlaceOrder ${err.code}; reconciling OrderBook before taking any further action`, { internalOrderId: dbOrder.id, accountSlot: slot, remarksTag });
+                const reconciled = await this.reconcileAfterTimeout(dbOrder.id, session.clientId, session.accountId, session.sessionToken, remarksTag, req.contract.tradingSymbol, req.quantity, slot);
                 return reconciled;
             }
             const reason = err instanceof Error ? err.message : String(err);
@@ -222,7 +251,7 @@ export class OrderExecutionEngine {
             };
         }
         // 5. Verify actual execution via OrderBook and TradeBook (never assume fill from PlaceOrder response)
-        return this.verifyOrderExecution(dbOrder.id, brokerOrderId, session.clientId, session.accountId, session.sessionToken, req.quantity);
+        return this.verifyOrderExecution(dbOrder.id, brokerOrderId, session.clientId, session.accountId, session.sessionToken, req.quantity, slot);
     }
     computeOrderPricing(side, ltp, tickSize, policy, bufferPct, purpose, maxAcceptableUnitPrice) {
         // CRITICAL CAPITAL SAFETY: ENTRY BUY orders with a capital spending ceiling MUST use a
@@ -288,17 +317,18 @@ export class OrderExecutionEngine {
             isSimulated: true,
         };
     }
-    async reconcileAfterTimeout(internalOrderId, uid, actid, jKey, remarksTag, tradingSymbol, requestedQuantity) {
+    async reconcileAfterTimeout(internalOrderId, uid, actid, jKey, remarksTag, tradingSymbol, requestedQuantity, accountSlot = 1) {
+        const { client } = this.getSlotContext(accountSlot);
         try {
-            const orderBook = await this.brokerClient.getOrderBook(uid, jKey);
+            const orderBook = await client.getOrderBook(uid, jKey);
             const matched = orderBook.find((o) => o.remarks === remarksTag && o.tsym === tradingSymbol);
             if (matched) {
                 await prisma.orders.update({
                     where: { id: internalOrderId },
                     data: { brokerOrderId: matched.norenordno },
                 });
-                await auditLogger.log('INFO', 'RECONCILIATION', `Found timed-out order in broker OrderBook: ${matched.norenordno} (status=${matched.status})`, { internalOrderId, brokerOrderId: matched.norenordno });
-                return this.verifyOrderExecution(internalOrderId, matched.norenordno, uid, actid, jKey, requestedQuantity);
+                await auditLogger.log('INFO', 'RECONCILIATION', `[ACC ${accountSlot}] Found timed-out order in broker OrderBook: ${matched.norenordno} (status=${matched.status})`, { internalOrderId, brokerOrderId: matched.norenordno, accountSlot });
+                return this.verifyOrderExecution(internalOrderId, matched.norenordno, uid, actid, jKey, requestedQuantity, accountSlot);
             }
             await prisma.orders.update({
                 where: { id: internalOrderId },
@@ -340,7 +370,8 @@ export class OrderExecutionEngine {
      * Polls briefly if the order is still PENDING/OPEN on the exchange so filled slices
      * are accurately captured (never returning 0 filled from a 1ms race).
      */
-    async verifyOrderExecution(internalOrderId, brokerOrderId, uid, actid, jKey, requestedQuantity) {
+    async verifyOrderExecution(internalOrderId, brokerOrderId, uid, actid, jKey, requestedQuantity, accountSlot = 1) {
+        const { client } = this.getSlotContext(accountSlot);
         const maxAttempts = 2;
         const pollDelayMs = 200;
         let obItem;
@@ -354,8 +385,8 @@ export class OrderExecutionEngine {
                 await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
             }
             const [orderBook, tradeBook] = await Promise.all([
-                this.brokerClient.getOrderBook(uid, jKey),
-                this.brokerClient.getTradeBook(uid, actid, jKey),
+                client.getOrderBook(uid, jKey),
+                client.getTradeBook(uid, actid, jKey),
             ]);
             obItem = orderBook.find((o) => o.norenordno === brokerOrderId);
             fills = tradeBook.filter((t) => t.norenordno === brokerOrderId);
@@ -457,16 +488,18 @@ export class OrderExecutionEngine {
      * sliced by exchange freeze quantity (<= 1,000 units) and strictly rate-limited (< 10 orders/sec).
      */
     async placeBrokerStopLossOrders(params) {
-        const key = `${params.contract.exchange}:${params.contract.tradingSymbol}`;
-        return this.withSymbolSlLock(key, () => this.placeBrokerStopLossSlicesUnlocked(params));
+        const slot = params.accountSlot ?? 1;
+        const key = `${slot}:${params.contract.exchange}:${params.contract.tradingSymbol}`;
+        return this.withSymbolSlLock(key, () => this.placeBrokerStopLossSlicesUnlocked({ ...params, accountSlot: slot }));
     }
     async placeBrokerStopLossSlicesUnlocked(params) {
         if (params.tradingMode === 'PAPER' || params.quantity <= 0) {
             return { placedOrderIds: [], failedSlices: 0 };
         }
-        const session = this.zebuAccount.getActiveSession();
+        const slot = params.accountSlot ?? 1;
+        const { client, session } = this.getSlotContext(slot);
         if (!session) {
-            await auditLogger.log('WARNING', 'STOPLOSS', `Cannot place MYNT SL-LMT for ${params.contract.tradingSymbol}: Zebu session not active.`);
+            await auditLogger.log('WARNING', 'STOPLOSS', `[ACC ${slot}] Cannot place MYNT SL-LMT for ${params.contract.tradingSymbol}: Zebu session not active.`);
             return { placedOrderIds: [], failedSlices: 1 };
         }
         const freezeQty = params.contract.freezeQty && params.contract.freezeQty >= params.contract.lotSize
@@ -477,13 +510,13 @@ export class OrderExecutionEngine {
             : [params.quantity];
         const slMode = params.label === 'Breakeven' ? 'BREAKEVEN' : 'INITIAL';
         const { triggerStr, limitStr } = this.computeBrokerSlPrices(params.stopLossTriggerPrice, params.contract.tickSize, slMode);
-        const remarksTag = `SX_SL_${params.positionId.slice(-10)}`;
+        const remarksTag = `SX_SL_A${slot}_${params.positionId.slice(-8)}`;
         const placedOrderIds = [];
         let failedSlices = 0;
         for (const sliceQty of slices) {
             try {
-                await this.enforceOrderRateLimit();
-                const res = await this.brokerClient.placeOrder({
+                await this.enforceOrderRateLimit(slot);
+                const res = await client.placeOrder({
                     uid: session.clientId,
                     actid: session.accountId,
                     exch: params.contract.exchange,
@@ -503,9 +536,11 @@ export class OrderExecutionEngine {
                     if (params.tradingDayId && params.tradingDate) {
                         try {
                             await prisma.orders.upsert({
-                                where: { idempotencyKey: `MYNT_SL_${res.norenordno}` },
+                                where: { idempotencyKey: `MYNT_SL_ACC${slot}_${res.norenordno}` },
                                 create: {
-                                    idempotencyKey: `MYNT_SL_${res.norenordno}`,
+                                    idempotencyKey: `MYNT_SL_ACC${slot}_${res.norenordno}`,
+                                    accountSlot: slot,
+                                    accountClientId: session.clientId,
                                     strategyId: 'SENSEX_MOMENTUM_V1',
                                     tradingDayId: params.tradingDayId,
                                     tradingDate: params.tradingDate,
@@ -539,15 +574,15 @@ export class OrderExecutionEngine {
                 }
                 else {
                     failedSlices += 1;
-                    await auditLogger.log('WARNING', 'STOPLOSS', `MYNT SL-LMT slice rejected for ${params.contract.tradingSymbol} qty=${sliceQty}: ${res.emsg ?? 'unknown'}`, { positionId: params.positionId });
+                    await auditLogger.log('WARNING', 'STOPLOSS', `[ACC ${slot}] MYNT SL-LMT slice rejected for ${params.contract.tradingSymbol} qty=${sliceQty}: ${res.emsg ?? 'unknown'}`, { positionId: params.positionId, accountSlot: slot });
                 }
             }
             catch (err) {
                 failedSlices += 1;
-                await auditLogger.log('WARNING', 'STOPLOSS', `MYNT SL-LMT slice error for ${params.contract.tradingSymbol} qty=${sliceQty}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId });
+                await auditLogger.log('WARNING', 'STOPLOSS', `[ACC ${slot}] MYNT SL-LMT slice error for ${params.contract.tradingSymbol} qty=${sliceQty}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId, accountSlot: slot });
             }
         }
-        await auditLogger.log(failedSlices === 0 ? 'SUCCESS' : 'WARNING', 'STOPLOSS', `MYNT ${params.label ?? 'Initial'} SL-LMT placed for ${params.contract.tradingSymbol}: ${placedOrderIds.length}/${slices.length} slice(s) @ trigger ₹${triggerStr}, limit ₹${limitStr}`, { positionId: params.positionId, placedOrderIds, failedSlices });
+        await auditLogger.log(failedSlices === 0 ? 'SUCCESS' : 'WARNING', 'STOPLOSS', `[ACC ${slot}] MYNT ${params.label ?? 'Initial'} SL-LMT placed for ${params.contract.tradingSymbol}: ${placedOrderIds.length}/${slices.length} slice(s) @ trigger ₹${triggerStr}, limit ₹${limitStr}`, { positionId: params.positionId, accountSlot: slot, placedOrderIds, failedSlices });
         return { placedOrderIds, failedSlices };
     }
     /**
@@ -556,33 +591,35 @@ export class OrderExecutionEngine {
      * so it can NEVER double-place SL orders when delayed LMT BUY slices finish filling.
      */
     async ensureBrokerStopLossCoverage(params) {
-        const key = `${params.contract.exchange}:${params.contract.tradingSymbol}`;
-        return this.withSymbolSlLock(key, () => this.ensureBrokerStopLossCoverageUnlocked(params));
+        const slot = params.accountSlot ?? 1;
+        const key = `${slot}:${params.contract.exchange}:${params.contract.tradingSymbol}`;
+        return this.withSymbolSlLock(key, () => this.ensureBrokerStopLossCoverageUnlocked({ ...params, accountSlot: slot }));
     }
     async ensureBrokerStopLossCoverageUnlocked(params) {
         if (params.tradingMode === 'PAPER' || params.targetQuantity <= 0) {
             return { alreadyCovered: 0, newlyPlacedOrders: 0, failedSlices: 0 };
         }
-        const session = this.zebuAccount.getActiveSession();
+        const slot = params.accountSlot ?? 1;
+        const { client, session } = this.getSlotContext(slot);
         if (!session) {
             return { alreadyCovered: 0, newlyPlacedOrders: 0, failedSlices: 0 };
         }
         const slMode = params.breakevenActivated ? 'BREAKEVEN' : 'INITIAL';
         const { triggerStr, limitStr } = this.computeBrokerSlPrices(params.stopLossTriggerPrice, params.contract.tickSize, slMode);
-        const orderBook = await this.brokerClient.getOrderBook(session.clientId, session.sessionToken);
+        const orderBook = await client.getOrderBook(session.clientId, session.sessionToken);
         const pendingSlOrders = orderBook.filter((o) => o.exch === params.contract.exchange &&
             o.tsym === params.contract.tradingSymbol &&
             o.trantype === 'S' &&
             ['TRIGGER_PENDING', 'OPEN', 'PENDING', 'OPEN PENDING'].includes((o.status ?? '').toUpperCase()));
         // Keep ALL existing slices of this leg aligned to the exact same updated average SL trigger & limit
-        if (this.brokerClient.modifyOrder) {
+        if (client.modifyOrder) {
             for (const o of pendingSlOrders) {
                 const curTrg = o.trgprc ? Number(o.trgprc).toFixed(2) : '';
                 const curPrc = o.prc ? Number(o.prc).toFixed(2) : '';
                 if (curTrg !== triggerStr || curPrc !== limitStr) {
                     try {
-                        await this.enforceOrderRateLimit();
-                        const modRes = await this.brokerClient.modifyOrder({
+                        await this.enforceOrderRateLimit(slot);
+                        const modRes = await client.modifyOrder({
                             uid: session.clientId,
                             exch: o.exch,
                             norenordno: o.norenordno,
@@ -597,7 +634,7 @@ export class OrderExecutionEngine {
                         if (modRes.stat === 'Ok') {
                             try {
                                 await prisma.orders.updateMany({
-                                    where: { brokerOrderId: o.norenordno },
+                                    where: { brokerOrderId: o.norenordno, accountSlot: slot },
                                     data: {
                                         purpose: slMode === 'BREAKEVEN' ? 'EXIT_BREAKEVEN' : 'EXIT_INITIAL_SL',
                                         requestedPrice: limitStr,
@@ -621,6 +658,7 @@ export class OrderExecutionEngine {
             return { alreadyCovered, newlyPlacedOrders: 0, failedSlices: 0 };
         }
         const res = await this.placeBrokerStopLossSlicesUnlocked({
+            accountSlot: slot,
             tradingMode: params.tradingMode,
             tradingDayId: params.tradingDayId,
             tradingDate: params.tradingDate,
@@ -646,23 +684,24 @@ export class OrderExecutionEngine {
         if (params.tradingMode === 'PAPER' || params.openQuantity <= 0) {
             return { modifiedCount: 0, failedCount: 0 };
         }
-        const session = this.zebuAccount.getActiveSession();
+        const slot = params.accountSlot ?? 1;
+        const { client, session } = this.getSlotContext(slot);
         if (!session)
             return { modifiedCount: 0, failedCount: 0 };
         const { triggerStr, limitStr } = this.computeBrokerSlPrices(params.breakevenPrice, params.contract.tickSize, 'BREAKEVEN');
         let modifiedCount = 0;
         let failedCount = 0;
         try {
-            const orderBook = await this.brokerClient.getOrderBook(session.clientId, session.sessionToken);
+            const orderBook = await client.getOrderBook(session.clientId, session.sessionToken);
             const pendingSlOrders = orderBook.filter((o) => o.exch === params.contract.exchange &&
                 o.tsym === params.contract.tradingSymbol &&
                 o.trantype === 'S' &&
                 ['TRIGGER_PENDING', 'OPEN', 'PENDING', 'OPEN PENDING'].includes((o.status ?? '').toUpperCase()));
-            if (pendingSlOrders.length > 0 && this.brokerClient.modifyOrder) {
+            if (pendingSlOrders.length > 0 && client.modifyOrder) {
                 for (const o of pendingSlOrders) {
                     try {
-                        await this.enforceOrderRateLimit();
-                        const res = await this.brokerClient.modifyOrder({
+                        await this.enforceOrderRateLimit(slot);
+                        const res = await client.modifyOrder({
                             uid: session.clientId,
                             exch: o.exch,
                             norenordno: o.norenordno,
@@ -678,7 +717,7 @@ export class OrderExecutionEngine {
                             modifiedCount += 1;
                             try {
                                 await prisma.orders.updateMany({
-                                    where: { brokerOrderId: o.norenordno },
+                                    where: { brokerOrderId: o.norenordno, accountSlot: slot },
                                     data: { purpose: 'EXIT_BREAKEVEN', requestedPrice: limitStr },
                                 });
                             }
@@ -688,24 +727,25 @@ export class OrderExecutionEngine {
                         }
                         else {
                             failedCount += 1;
-                            await auditLogger.log('WARNING', 'BREAKEVEN', `MYNT ModifyOrder failed for ${o.norenordno}: ${res.emsg ?? 'unknown'}`, { positionId: params.positionId, norenordno: o.norenordno });
+                            await auditLogger.log('WARNING', 'BREAKEVEN', `[ACC ${slot}] MYNT ModifyOrder failed for ${o.norenordno}: ${res.emsg ?? 'unknown'}`, { positionId: params.positionId, accountSlot: slot, norenordno: o.norenordno });
                         }
                     }
                     catch (err) {
                         failedCount += 1;
-                        await auditLogger.log('WARNING', 'BREAKEVEN', `MYNT ModifyOrder error for ${o.norenordno}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId, norenordno: o.norenordno });
+                        await auditLogger.log('WARNING', 'BREAKEVEN', `[ACC ${slot}] MYNT ModifyOrder error for ${o.norenordno}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId, accountSlot: slot, norenordno: o.norenordno });
                     }
                 }
-                await auditLogger.log(failedCount === 0 ? 'SUCCESS' : 'WARNING', 'BREAKEVEN', `MYNT SL-LMT moved to Breakeven for ${params.contract.tradingSymbol}: ${modifiedCount}/${pendingSlOrders.length} slice(s) modified to trigger ₹${triggerStr}, limit ₹${limitStr}`, { positionId: params.positionId, modifiedCount, failedCount });
+                await auditLogger.log(failedCount === 0 ? 'SUCCESS' : 'WARNING', 'BREAKEVEN', `[ACC ${slot}] MYNT SL-LMT moved to Breakeven for ${params.contract.tradingSymbol}: ${modifiedCount}/${pendingSlOrders.length} slice(s) modified to trigger ₹${triggerStr}, limit ₹${limitStr}`, { positionId: params.positionId, accountSlot: slot, modifiedCount, failedCount });
                 return { modifiedCount, failedCount };
             }
             // No resting SL orders found on MYNT (e.g. after restart) -> verify broker netqty and place fresh BE SL-LMT
-            const posBook = await this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken);
+            const posBook = await client.getPositionBook(session.clientId, session.accountId, session.sessionToken);
             const brokerPos = posBook.find((p) => p.exch === params.contract.exchange && p.tsym === params.contract.tradingSymbol);
             const brokerNetQty = brokerPos ? Math.max(0, Number(brokerPos.netqty ?? 0)) : 0;
             const qtyToProtect = Math.min(params.openQuantity, brokerNetQty);
             if (qtyToProtect > 0) {
                 const placed = await this.placeBrokerStopLossOrders({
+                    accountSlot: slot,
                     tradingMode: params.tradingMode,
                     positionId: params.positionId,
                     contract: params.contract,
@@ -733,7 +773,8 @@ export class OrderExecutionEngine {
         if (params.tradingMode === 'PAPER') {
             return { cancelledCount: 0, cancelledBuyCount: 0, remainingPendingCount: 0, brokerNetQty: null, brokerSellAvgPrice: null };
         }
-        const session = this.zebuAccount.getActiveSession();
+        const slot = params.accountSlot ?? 1;
+        const { client, session } = this.getSlotContext(slot);
         if (!session) {
             return { cancelledCount: 0, cancelledBuyCount: 0, remainingPendingCount: 0, brokerNetQty: null, brokerSellAvgPrice: null };
         }
@@ -742,7 +783,7 @@ export class OrderExecutionEngine {
         let cancelledBuyCount = 0;
         let remainingPendingCount = 0;
         try {
-            const orderBook = await this.brokerClient.getOrderBook(session.clientId, session.sessionToken);
+            const orderBook = await client.getOrderBook(session.clientId, session.sessionToken);
             const pendingSells = orderBook.filter((o) => o.exch === params.exchange &&
                 o.tsym === params.tradingSymbol &&
                 o.trantype === 'S' &&
@@ -753,26 +794,26 @@ export class OrderExecutionEngine {
                 pendingStatuses.has((o.status ?? '').toUpperCase()));
             for (const o of pendingSells) {
                 try {
-                    await this.enforceOrderRateLimit();
-                    const res = await this.brokerClient.cancelOrder(session.clientId, o.norenordno, session.sessionToken);
+                    await this.enforceOrderRateLimit(slot);
+                    const res = await client.cancelOrder(session.clientId, o.norenordno, session.sessionToken);
                     if (res.stat === 'Ok') {
                         cancelledCount += 1;
                     }
                 }
                 catch (err) {
-                    await auditLogger.log('WARNING', 'EXIT', `CancelOrder error for ${o.norenordno} (${params.tradingSymbol}): ${err instanceof Error ? err.message : String(err)}`);
+                    await auditLogger.log('WARNING', 'EXIT', `[ACC ${slot}] CancelOrder error for ${o.norenordno} (${params.tradingSymbol}): ${err instanceof Error ? err.message : String(err)}`);
                 }
             }
             // Cancel any unfilled OPEN/PENDING BUY slices so they NEVER fill later after SL/BE/Exit!
             for (const o of pendingBuys) {
                 try {
-                    await this.enforceOrderRateLimit();
-                    const res = await this.brokerClient.cancelOrder(session.clientId, o.norenordno, session.sessionToken);
+                    await this.enforceOrderRateLimit(slot);
+                    const res = await client.cancelOrder(session.clientId, o.norenordno, session.sessionToken);
                     if (res.stat === 'Ok') {
                         cancelledBuyCount += 1;
                         try {
                             await prisma.orders.updateMany({
-                                where: { brokerOrderId: o.norenordno },
+                                where: { brokerOrderId: o.norenordno, accountSlot: slot },
                                 data: { status: 'CANCELLED', rejectionReason: 'Auto-cancelled unfilled BUY slice on SL/exit' },
                             });
                         }
@@ -782,14 +823,14 @@ export class OrderExecutionEngine {
                     }
                 }
                 catch (err) {
-                    await auditLogger.log('WARNING', 'EXIT', `CancelOrder error for pending BUY ${o.norenordno} (${params.tradingSymbol}): ${err instanceof Error ? err.message : String(err)}`);
+                    await auditLogger.log('WARNING', 'EXIT', `[ACC ${slot}] CancelOrder error for pending BUY ${o.norenordno} (${params.tradingSymbol}): ${err instanceof Error ? err.message : String(err)}`);
                 }
             }
             // Fast verification loop (up to 3 checks x 120ms) to confirm 0 pending SELL orders remain
             if (pendingSells.length > 0) {
                 for (let check = 0; check < 3; check++) {
                     await new Promise((r) => setTimeout(r, 120));
-                    const verifyBook = await this.brokerClient.getOrderBook(session.clientId, session.sessionToken);
+                    const verifyBook = await client.getOrderBook(session.clientId, session.sessionToken);
                     const stillOpen = verifyBook.filter((o) => o.exch === params.exchange &&
                         o.tsym === params.tradingSymbol &&
                         o.trantype === 'S' &&
@@ -800,19 +841,19 @@ export class OrderExecutionEngine {
                 }
             }
             // Read live Zebu PositionBook to confirm exact remaining netqty (prevents double-sell if MYNT SL already filled!)
-            const posBook = await this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken);
+            const posBook = await client.getPositionBook(session.clientId, session.accountId, session.sessionToken);
             const brokerPos = posBook.find((p) => p.exch === params.exchange && p.tsym === params.tradingSymbol);
             const brokerNetQty = brokerPos ? Math.max(0, Number(brokerPos.netqty ?? 0)) : 0;
             const sellAvgRaw = brokerPos?.daysellavgprc && Number(brokerPos.daysellavgprc) > 0
                 ? new Decimal(brokerPos.daysellavgprc)
                 : null;
             if (cancelledCount > 0 || cancelledBuyCount > 0) {
-                await auditLogger.log('INFO', 'EXIT', `Pre-exit MYNT cleanup for ${params.tradingSymbol}: cancelled ${cancelledCount} pending SELL/SL order(s) and ${cancelledBuyCount} unfilled BUY slice(s), remainingPendingSell=${remainingPendingCount}, brokerNetQty=${brokerNetQty}`);
+                await auditLogger.log('INFO', 'EXIT', `[ACC ${slot}] Pre-exit MYNT cleanup for ${params.tradingSymbol}: cancelled ${cancelledCount} pending SELL/SL order(s) and ${cancelledBuyCount} unfilled BUY slice(s), remainingPendingSell=${remainingPendingCount}, brokerNetQty=${brokerNetQty}`);
             }
             return { cancelledCount, cancelledBuyCount, remainingPendingCount, brokerNetQty, brokerSellAvgPrice: sellAvgRaw };
         }
         catch (err) {
-            await auditLogger.log('WARNING', 'EXIT', `Pre-exit MYNT SL cancellation check failed for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`);
+            await auditLogger.log('WARNING', 'EXIT', `[ACC ${slot}] Pre-exit MYNT SL cancellation check failed for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`);
             return { cancelledCount, cancelledBuyCount, remainingPendingCount, brokerNetQty: null, brokerSellAvgPrice: null };
         }
     }
@@ -824,27 +865,28 @@ export class OrderExecutionEngine {
         if (params.tradingMode === 'PAPER') {
             return { cancelledBuyCount: 0 };
         }
-        const session = this.zebuAccount.getActiveSession();
+        const slot = params.accountSlot ?? 1;
+        const { client, session } = this.getSlotContext(slot);
         if (!session) {
             return { cancelledBuyCount: 0 };
         }
         const pendingStatuses = new Set(['OPEN', 'PENDING', 'TRIGGER_PENDING', 'OPEN PENDING', 'VALIDATION PENDING']);
         let cancelledBuyCount = 0;
         try {
-            const orderBook = await this.brokerClient.getOrderBook(session.clientId, session.sessionToken);
+            const orderBook = await client.getOrderBook(session.clientId, session.sessionToken);
             const pendingBuys = orderBook.filter((o) => o.exch === params.exchange &&
                 o.tsym === params.tradingSymbol &&
                 o.trantype === 'B' &&
                 pendingStatuses.has((o.status ?? '').toUpperCase()));
             for (const o of pendingBuys) {
                 try {
-                    await this.enforceOrderRateLimit();
-                    const res = await this.brokerClient.cancelOrder(session.clientId, o.norenordno, session.sessionToken);
+                    await this.enforceOrderRateLimit(slot);
+                    const res = await client.cancelOrder(session.clientId, o.norenordno, session.sessionToken);
                     if (res.stat === 'Ok') {
                         cancelledBuyCount += 1;
                         try {
                             await prisma.orders.updateMany({
-                                where: { brokerOrderId: o.norenordno },
+                                where: { brokerOrderId: o.norenordno, accountSlot: slot },
                                 data: { status: 'CANCELLED', rejectionReason: 'Auto-cancelled unfilled BUY slice on SL/exit' },
                             });
                         }
@@ -854,15 +896,15 @@ export class OrderExecutionEngine {
                     }
                 }
                 catch (err) {
-                    await auditLogger.log('WARNING', 'EXIT', `CancelOrder error for pending BUY ${o.norenordno} (${params.tradingSymbol}): ${err instanceof Error ? err.message : String(err)}`);
+                    await auditLogger.log('WARNING', 'EXIT', `[ACC ${slot}] CancelOrder error for pending BUY ${o.norenordno} (${params.tradingSymbol}): ${err instanceof Error ? err.message : String(err)}`);
                 }
             }
             if (cancelledBuyCount > 0) {
-                await auditLogger.log('INFO', 'EXIT', `Cancelled ${cancelledBuyCount} unfilled pending BUY slice(s) for ${params.tradingSymbol} on SL/exit so they cannot fill later.`);
+                await auditLogger.log('INFO', 'EXIT', `[ACC ${slot}] Cancelled ${cancelledBuyCount} unfilled pending BUY slice(s) for ${params.tradingSymbol} on SL/exit so they cannot fill later.`);
             }
         }
         catch (err) {
-            await auditLogger.log('WARNING', 'EXIT', `Pending BUY cancellation check failed for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`);
+            await auditLogger.log('WARNING', 'EXIT', `[ACC ${slot}] Pending BUY cancellation check failed for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`);
         }
         return { cancelledBuyCount };
     }
@@ -883,7 +925,8 @@ export class OrderExecutionEngine {
                 zebuTotalDayCharges: null,
             };
         }
-        const session = this.zebuAccount.getActiveSession();
+        const slot = params.accountSlot ?? 1;
+        const { client, session } = this.getSlotContext(slot);
         if (!session) {
             return {
                 source: 'LOCAL_FALLBACK',
@@ -901,7 +944,7 @@ export class OrderExecutionEngine {
         const zebuTotalDayCharges = null;
         let verifiedFromBroker = false;
         try {
-            const posBook = await this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken);
+            const posBook = await client.getPositionBook(session.clientId, session.accountId, session.sessionToken);
             const bp = posBook.find((p) => p.exch === params.exchange && p.tsym === params.tradingSymbol);
             if (bp) {
                 const buyQty = Number(bp.daybuyqty ?? 0);
@@ -931,7 +974,7 @@ export class OrderExecutionEngine {
             }
         }
         catch (err) {
-            await auditLogger.log('WARNING', 'EXIT', `Could not fetch Zebu PositionBook realized P&L for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId }, params.tradingDate);
+            await auditLogger.log('WARNING', 'EXIT', `[ACC ${slot}] Could not fetch Zebu PositionBook realized P&L for ${params.tradingSymbol}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId, accountSlot: slot }, params.tradingDate);
         }
         return {
             source: verifiedFromBroker ? 'ZEBU_LIVE' : 'LOCAL_FALLBACK',
@@ -946,14 +989,14 @@ export class OrderExecutionEngine {
      * Queries live Zebu PositionBook netqty for a specific contract after exit slices.
      * Returns null in PAPER mode or if Zebu PositionBook is temporarily unavailable.
      */
-    async getLiveBrokerNetQty(tradingMode, exchange, tradingSymbol) {
+    async getLiveBrokerNetQty(tradingMode, exchange, tradingSymbol, accountSlot = 1) {
         if (tradingMode === 'PAPER')
             return null;
-        const session = this.zebuAccount.getActiveSession();
+        const { client, session } = this.getSlotContext(accountSlot);
         if (!session)
             return null;
         try {
-            const posBook = await this.brokerClient.getPositionBook(session.clientId, session.accountId, session.sessionToken);
+            const posBook = await client.getPositionBook(session.clientId, session.accountId, session.sessionToken);
             const bp = posBook.find((p) => p.exch === exchange && p.tsym === tradingSymbol);
             if (!bp)
                 return 0;
