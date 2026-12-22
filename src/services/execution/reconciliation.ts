@@ -51,6 +51,7 @@ export interface BrokerSlExitNotification {
 export class ReconciliationService {
   private onPositionSynced?: (pos: SyncedPositionNotification) => Promise<void>;
   private onPositionClosedByBrokerSl?: (info: BrokerSlExitNotification) => Promise<void>;
+  private inFlightReconcile: Promise<ReconciliationSummary> | null = null;
 
   constructor(
     private readonly brokerClient: IBrokerClient,
@@ -84,6 +85,16 @@ export class ReconciliationService {
   }
 
   async reconcile(tradingDate: string = getIstDateString()): Promise<ReconciliationSummary> {
+    if (this.inFlightReconcile) {
+      return this.inFlightReconcile;
+    }
+    this.inFlightReconcile = this.executeReconcile(tradingDate).finally(() => {
+      this.inFlightReconcile = null;
+    });
+    return this.inFlightReconcile;
+  }
+
+  private async executeReconcile(tradingDate: string): Promise<ReconciliationSummary> {
     const config = await prisma.strategyConfigurations.findUnique({
       where: { strategyId: 'SENSEX_MOMENTUM_V1' },
     });

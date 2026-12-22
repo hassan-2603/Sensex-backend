@@ -15,6 +15,7 @@ export class ReconciliationService {
     zebuAccount;
     onPositionSynced;
     onPositionClosedByBrokerSl;
+    inFlightReconcile = null;
     constructor(brokerClient, zebuAccount) {
         this.brokerClient = brokerClient;
         this.zebuAccount = zebuAccount;
@@ -40,6 +41,15 @@ export class ReconciliationService {
         return { slot: 1, account: this.zebuAccount, client: this.brokerClient, session };
     }
     async reconcile(tradingDate = getIstDateString()) {
+        if (this.inFlightReconcile) {
+            return this.inFlightReconcile;
+        }
+        this.inFlightReconcile = this.executeReconcile(tradingDate).finally(() => {
+            this.inFlightReconcile = null;
+        });
+        return this.inFlightReconcile;
+    }
+    async executeReconcile(tradingDate) {
         const config = await prisma.strategyConfigurations.findUnique({
             where: { strategyId: 'SENSEX_MOMENTUM_V1' },
         });
