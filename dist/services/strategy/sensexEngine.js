@@ -144,6 +144,8 @@ export class SensexStrategyEngine extends EventEmitter {
         }
         if (!this.reconcileTimer) {
             this.reconcileTimer = setInterval(() => {
+                if (this.entryInProgress || this.exitingPositionIds.size > 0)
+                    return;
                 void this.reconciliation.reconcile(getIstDateString(this.clock.now())).catch(() => { });
             }, 30_000);
         }
@@ -1101,20 +1103,19 @@ export class SensexStrategyEngine extends EventEmitter {
                 });
             }
         }
-        // 6. Phase 2: Immediately place MYNT Initial SL-LMT for each leg's exact filled quantity
-        // (full if fully bought, partial if partially bought; any remaining OPEN BUY slices auto-get delta SL via 5s reconciler)
+        // 6. Phase 2: Idempotently ensure MYNT Initial SL-LMT covers each leg's exact filled quantity
+        // (using OrderBook-checked delta coverage so concurrent reconciler ticks can never double-place SL slices)
         for (const item of filledLegsForSl) {
-            await this.orderEngine.placeBrokerStopLossOrders({
+            await this.orderEngine.ensureBrokerStopLossCoverage({
                 tradingMode: params.tradingMode,
                 tradingDayId: params.tradingDayId,
                 tradingDate: params.today,
                 positionId: item.positionId,
                 contract: item.contract,
-                quantity: item.filledQty,
+                targetQuantity: item.filledQty,
                 stopLossTriggerPrice: item.initialStopLoss,
+                breakevenActivated: false,
                 productType: params.productType,
-                slBufferPct: params.marketableLimitBufferPct,
-                label: 'Initial',
             });
         }
         const finalAuditStatus = filledLegsCount === allocation.legs.length

@@ -59,11 +59,25 @@ function mapBrokerStatus(rawStatus: string): OrderStatus {
  */
 export class OrderExecutionEngine {
   private readonly orderRateLimiter = new BrokerOrderRateLimiter(8, 115, 1000); // Strictly < 10 orders/second
+  private readonly slLockBySymbol = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly brokerClient: IBrokerClient,
     private readonly zebuAccount: ZebuAccountService
   ) {}
+
+  private async withSymbolSlLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.slLockBySymbol.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    this.slLockBySymbol.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (this.slLockBySymbol.get(key) === run) {
+        this.slLockBySymbol.delete(key);
+      }
+    }
+  }
 
   private async enforceOrderRateLimit(): Promise<void> {
     await this.orderRateLimiter.acquire();
@@ -594,6 +608,22 @@ export class OrderExecutionEngine {
     slBufferPct?: Decimal;
     label?: string;
   }): Promise<{ placedOrderIds: string[]; failedSlices: number }> {
+    const key = `${params.contract.exchange}:${params.contract.tradingSymbol}`;
+    return this.withSymbolSlLock(key, () => this.placeBrokerStopLossSlicesUnlocked(params));
+  }
+
+  private async placeBrokerStopLossSlicesUnlocked(params: {
+    tradingMode: TradingMode;
+    tradingDayId?: string;
+    tradingDate?: string;
+    positionId: string;
+    contract: VerifiedOptionContract;
+    quantity: number;
+    stopLossTriggerPrice: Decimal;
+    productType: string;
+    slBufferPct?: Decimal;
+    label?: string;
+  }): Promise<{ placedOrderIds: string[]; failedSlices: number }> {
     if (params.tradingMode === 'PAPER' || params.quantity <= 0) {
       return { placedOrderIds: [], failedSlices: 0 };
     }
@@ -729,6 +759,21 @@ export class OrderExecutionEngine {
     breakevenActivated: boolean;
     productType: string;
   }): Promise<{ alreadyCovered: number; newlyPlacedOrders: number; failedSlices: number }> {
+    const key = `${params.contract.exchange}:${params.contract.tradingSymbol}`;
+    return this.withSymbolSlLock(key, () => this.ensureBrokerStopLossCoverageUnlocked(params));
+  }
+
+  private async ensureBrokerStopLossCoverageUnlocked(params: {
+    tradingMode: TradingMode;
+    tradingDayId?: string;
+    tradingDate?: string;
+    positionId: string;
+    contract: VerifiedOptionContract;
+    targetQuantity: number;
+    stopLossTriggerPrice: Decimal;
+    breakevenActivated: boolean;
+    productType: string;
+  }): Promise<{ alreadyCovered: number; newlyPlacedOrders: number; failedSlices: number }> {
     if (params.tradingMode === 'PAPER' || params.targetQuantity <= 0) {
       return { alreadyCovered: 0, newlyPlacedOrders: 0, failedSlices: 0 };
     }
@@ -804,7 +849,7 @@ export class OrderExecutionEngine {
       return { alreadyCovered, newlyPlacedOrders: 0, failedSlices: 0 };
     }
 
-    const res = await this.placeBrokerStopLossOrders({
+    const res = await this.placeBrokerStopLossSlicesUnlocked({
       tradingMode: params.tradingMode,
       tradingDayId: params.tradingDayId,
       tradingDate: params.tradingDate,

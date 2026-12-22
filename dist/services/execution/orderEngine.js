@@ -31,9 +31,23 @@ export class OrderExecutionEngine {
     brokerClient;
     zebuAccount;
     orderRateLimiter = new BrokerOrderRateLimiter(8, 115, 1000); // Strictly < 10 orders/second
+    slLockBySymbol = new Map();
     constructor(brokerClient, zebuAccount) {
         this.brokerClient = brokerClient;
         this.zebuAccount = zebuAccount;
+    }
+    async withSymbolSlLock(key, fn) {
+        const prev = this.slLockBySymbol.get(key) ?? Promise.resolve();
+        const run = prev.catch(() => undefined).then(fn);
+        this.slLockBySymbol.set(key, run);
+        try {
+            return await run;
+        }
+        finally {
+            if (this.slLockBySymbol.get(key) === run) {
+                this.slLockBySymbol.delete(key);
+            }
+        }
     }
     async enforceOrderRateLimit() {
         await this.orderRateLimiter.acquire();
@@ -443,6 +457,10 @@ export class OrderExecutionEngine {
      * sliced by exchange freeze quantity (<= 1,000 units) and strictly rate-limited (< 10 orders/sec).
      */
     async placeBrokerStopLossOrders(params) {
+        const key = `${params.contract.exchange}:${params.contract.tradingSymbol}`;
+        return this.withSymbolSlLock(key, () => this.placeBrokerStopLossSlicesUnlocked(params));
+    }
+    async placeBrokerStopLossSlicesUnlocked(params) {
         if (params.tradingMode === 'PAPER' || params.quantity <= 0) {
             return { placedOrderIds: [], failedSlices: 0 };
         }
@@ -538,6 +556,10 @@ export class OrderExecutionEngine {
      * so it can NEVER double-place SL orders when delayed LMT BUY slices finish filling.
      */
     async ensureBrokerStopLossCoverage(params) {
+        const key = `${params.contract.exchange}:${params.contract.tradingSymbol}`;
+        return this.withSymbolSlLock(key, () => this.ensureBrokerStopLossCoverageUnlocked(params));
+    }
+    async ensureBrokerStopLossCoverageUnlocked(params) {
         if (params.tradingMode === 'PAPER' || params.targetQuantity <= 0) {
             return { alreadyCovered: 0, newlyPlacedOrders: 0, failedSlices: 0 };
         }
@@ -598,7 +620,7 @@ export class OrderExecutionEngine {
         if (missingQty <= 0) {
             return { alreadyCovered, newlyPlacedOrders: 0, failedSlices: 0 };
         }
-        const res = await this.placeBrokerStopLossOrders({
+        const res = await this.placeBrokerStopLossSlicesUnlocked({
             tradingMode: params.tradingMode,
             tradingDayId: params.tradingDayId,
             tradingDate: params.tradingDate,
