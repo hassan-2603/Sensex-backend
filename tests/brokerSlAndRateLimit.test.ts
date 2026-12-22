@@ -345,4 +345,120 @@ describe('Strict < 10 Orders/Sec Rate Limiter & Zebu MYNT Resting SL Sync', () =
     expect(res.charges.toFixed(2)).toBe('0.00');
     expect(res.exitPrice.toFixed(4)).toBe('316.3262');
   });
+
+  it('clamps SL placement to live broker netqty, skips during active exit, and guards BE SL-LMT trigger below LTP', async () => {
+    // 1. Clamps to broker netqty (e.g. local target=2000, broker holds 1000, 1000 SL already active -> 0 new SL orders!)
+    const placedExcess: string[] = [];
+    const mockBroker1 = {
+      placeOrder: vi.fn(async (p) => {
+        placedExcess.push(p.qty);
+        return { stat: 'Ok' as const, norenordno: 'SL_X' };
+      }),
+      getOrderBook: vi.fn(async () => [
+        { norenordno: 'SL_1', exch: 'BFO', tsym: 'SENSEX26D1784500PE', qty: '1000', trantype: 'S', prctyp: 'SL-LMT', status: 'TRIGGER_PENDING', prd: 'M' },
+      ]),
+      getPositionBook: vi.fn(async () => [
+        { exch: 'BFO', tsym: 'SENSEX26D1784500PE', netqty: '1000', lp: '550.00' },
+      ]),
+    } as unknown as IBrokerClient;
+
+    const mockAccount = {
+      getActiveSession: () => ({ clientId: '47000S30', accountId: '47000S30', sessionToken: 'TOK_TEST' }),
+    } as never;
+
+    const engine1 = new OrderExecutionEngine(mockBroker1, mockAccount);
+    const cov = await engine1.ensureBrokerStopLossCoverage({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_clamp_1',
+      contract: sampleContract,
+      targetQuantity: 2000,
+      stopLossTriggerPrice: new Decimal('250.00'),
+      breakevenActivated: false,
+      productType: 'M',
+    });
+    expect(cov.alreadyCovered).toBe(1000);
+    expect(cov.newlyPlacedOrders).toBe(0);
+    expect(placedExcess).toEqual([]);
+
+    // 2. Blocks placing new SL if an active non-SL SELL exit order is already open
+    const mockBroker2 = {
+      placeOrder: vi.fn(async () => ({ stat: 'Ok' as const, norenordno: 'SL_SHOULD_NOT_FIRE' })),
+      getOrderBook: vi.fn(async () => [
+        { norenordno: 'EXIT_1', exch: 'BFO', tsym: 'SENSEX26D1784500PE', qty: '1000', trantype: 'S', prctyp: 'MKT', status: 'OPEN', prd: 'M' },
+      ]),
+      getPositionBook: vi.fn(async () => [
+        { exch: 'BFO', tsym: 'SENSEX26D1784500PE', netqty: '1000', lp: '550.00' },
+      ]),
+    } as unknown as IBrokerClient;
+    const engine2 = new OrderExecutionEngine(mockBroker2, mockAccount);
+    const covExit = await engine2.ensureBrokerStopLossCoverage({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_exit_active',
+      contract: sampleContract,
+      targetQuantity: 1000,
+      stopLossTriggerPrice: new Decimal('250.00'),
+      breakevenActivated: false,
+      productType: 'M',
+    });
+    expect(covExit.newlyPlacedOrders).toBe(0);
+    expect(mockBroker2.placeOrder).not.toHaveBeenCalled();
+
+    // 3. Breakeven SL-LMT: Entry ₹500, standard BE would use trg=₹505, but if promoted OTM LTP is ₹503,
+    // tightens trigger below LTP (₹502.90) with limit ₹500.00 so Zebu never rejects trg > LTP
+    const modCalls: Array<Record<string, unknown>> = [];
+    const mockBroker3 = {
+      getOrderBook: vi.fn(async () => [
+        { norenordno: 'SL_1', exch: 'BFO', tsym: 'SENSEX26D1784500PE', qty: '1000', trantype: 'S', prctyp: 'SL-LMT', trgprc: '250.00', prc: '245.00', status: 'TRIGGER_PENDING', prd: 'M' },
+      ]),
+      getPositionBook: vi.fn(async () => [
+        { exch: 'BFO', tsym: 'SENSEX26D1784500PE', netqty: '1000', lp: '503.00' },
+      ]),
+      modifyOrder: vi.fn(async (p) => {
+        modCalls.push(p as unknown as Record<string, unknown>);
+        return { stat: 'Ok' as const, result: p.norenordno };
+      }),
+    } as unknown as IBrokerClient;
+    const engine3 = new OrderExecutionEngine(mockBroker3, mockAccount);
+    const beGuard = await engine3.modifyBrokerStopLossToBreakeven({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_be_ltp_guard',
+      contract: sampleContract,
+      openQuantity: 1000,
+      breakevenPrice: new Decimal('500.00'),
+      productType: 'M',
+      currentOptionLtp: new Decimal('503.00'),
+    });
+    expect(beGuard.modifiedCount).toBe(1);
+    expect(beGuard.failedCount).toBe(0);
+    expect(modCalls[0]?.trgprc).toBe('502.90');
+    expect(modCalls[0]?.prc).toBe('500.00');
+
+    // 4. If LTP already fell <= Entry ₹498, skips invalid ModifyOrder cleanly (0 rejections)
+    const modInvalidCalls: Array<Record<string, unknown>> = [];
+    const mockBroker4 = {
+      getOrderBook: vi.fn(async () => [
+        { norenordno: 'SL_1', exch: 'BFO', tsym: 'SENSEX26D1784500PE', qty: '1000', trantype: 'S', prctyp: 'SL-LMT', trgprc: '250.00', prc: '245.00', status: 'TRIGGER_PENDING', prd: 'M' },
+      ]),
+      getPositionBook: vi.fn(async () => [
+        { exch: 'BFO', tsym: 'SENSEX26D1784500PE', netqty: '1000', lp: '498.00' },
+      ]),
+      modifyOrder: vi.fn(async (p) => {
+        modInvalidCalls.push(p as unknown as Record<string, unknown>);
+        return { stat: 'Ok' as const, result: p.norenordno };
+      }),
+    } as unknown as IBrokerClient;
+    const engine4 = new OrderExecutionEngine(mockBroker4, mockAccount);
+    const beSkip = await engine4.modifyBrokerStopLossToBreakeven({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_be_ltp_below',
+      contract: sampleContract,
+      openQuantity: 1000,
+      breakevenPrice: new Decimal('500.00'),
+      productType: 'M',
+      currentOptionLtp: new Decimal('498.00'),
+    });
+    expect(beSkip.modifiedCount).toBe(0);
+    expect(beSkip.failedCount).toBe(0);
+    expect(modInvalidCalls).toHaveLength(0);
+  });
 });

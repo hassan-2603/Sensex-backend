@@ -609,15 +609,32 @@ export class OrderExecutionEngine {
    * Per user specification:
    * - INITIAL SL (-50%): Trigger = exact website SL (e.g. 250), Limit = Trigger - ₹5.00 (e.g. 245) [5 pts inner side]
    * - BREAKEVEN SL:      Limit   = exact website SL (e.g. 500), Trigger = Limit + ₹5.00 (e.g. 505) [5 pts outer side]
+   *
+   * Also guards against BSE/Zebu rejection when live option LTP is already at/below trigger
+   * (`SL trigger price must be < LTP` and `limit <= trigger`).
    */
   public computeBrokerSlPrices(
     websiteSlPrice: Decimal,
     tickSize: Decimal,
-    slMode: 'INITIAL' | 'BREAKEVEN' = 'INITIAL'
-  ): { triggerStr: string; limitStr: string } {
+    slMode: 'INITIAL' | 'BREAKEVEN' = 'INITIAL',
+    currentOptionLtp?: Decimal | null
+  ): { triggerStr: string; limitStr: string; invalidForLtp?: boolean } {
     if (slMode === 'BREAKEVEN') {
       const prc = Decimal.max(tickSize, roundToTickSize(websiteSlPrice, tickSize, 'NEAREST'));
-      const trg = roundToTickSize(prc.plus(5), tickSize, 'NEAREST');
+      let trg = roundToTickSize(prc.plus(5), tickSize, 'NEAREST');
+
+      if (currentOptionLtp && currentOptionLtp.gt(0) && currentOptionLtp.lte(trg)) {
+        if (currentOptionLtp.gt(prc.plus(tickSize))) {
+          trg = Decimal.max(prc, roundToTickSize(currentOptionLtp.minus(tickSize.mul(2)), tickSize, 'DOWN'));
+        } else {
+          return {
+            triggerStr: trg.toFixed(2),
+            limitStr: prc.toFixed(2),
+            invalidForLtp: true,
+          };
+        }
+      }
+
       return {
         triggerStr: trg.toFixed(2),
         limitStr: prc.toFixed(2),
@@ -630,10 +647,50 @@ export class OrderExecutionEngine {
     if (prc.gte(trg) && trg.gt(tickSize)) {
       prc = trg.minus(tickSize);
     }
+
+    if (currentOptionLtp && currentOptionLtp.gt(0) && currentOptionLtp.lte(trg)) {
+      return {
+        triggerStr: trg.toFixed(2),
+        limitStr: prc.toFixed(2),
+        invalidForLtp: true,
+      };
+    }
+
     return {
       triggerStr: trg.toFixed(2),
       limitStr: prc.toFixed(2),
     };
+  }
+
+  private static readonly PENDING_ORDER_STATUSES = new Set([
+    'TRIGGER_PENDING',
+    'OPEN',
+    'PENDING',
+    'OPEN PENDING',
+    'VALIDATION PENDING',
+    'MODIFY_PENDING',
+    'MODIFY VALIDATION PENDING',
+    'MODIFIED',
+    'AFTER MARKET ORDER REQ RECEIVED',
+  ]);
+
+  private isPendingSlOrder(o: ZebuOrderBookItem, exchange: string, tradingSymbol: string): boolean {
+    if (o.exch !== exchange || o.tsym !== tradingSymbol || o.trantype !== 'S') return false;
+    const status = (o.status ?? '').toUpperCase();
+    if (!OrderExecutionEngine.PENDING_ORDER_STATUSES.has(status)) return false;
+    const prctyp = (o.prctyp ?? '').toUpperCase();
+    if (prctyp && prctyp !== 'SL-LMT' && prctyp !== 'SL-MKT') return false;
+    return true;
+  }
+
+  private hasActiveNonSlSellExit(orderBook: ZebuOrderBookItem[], exchange: string, tradingSymbol: string): boolean {
+    return orderBook.some((o) => {
+      if (o.exch !== exchange || o.tsym !== tradingSymbol || o.trantype !== 'S') return false;
+      const status = (o.status ?? '').toUpperCase();
+      if (!OrderExecutionEngine.PENDING_ORDER_STATUSES.has(status)) return false;
+      const prctyp = (o.prctyp ?? '').toUpperCase();
+      return prctyp === 'MKT' || prctyp === 'LMT';
+    });
   }
 
   /**
@@ -693,11 +750,14 @@ export class OrderExecutionEngine {
         : [params.quantity];
 
     const slMode: 'INITIAL' | 'BREAKEVEN' = params.label === 'Breakeven' ? 'BREAKEVEN' : 'INITIAL';
-    const { triggerStr, limitStr } = this.computeBrokerSlPrices(
+    const { triggerStr, limitStr, invalidForLtp } = this.computeBrokerSlPrices(
       params.stopLossTriggerPrice,
       params.contract.tickSize,
       slMode
     );
+    if (invalidForLtp) {
+      return { placedOrderIds: [], failedSlices: 0 };
+    }
     const remarksTag = `SX_SL_A${slot}_${params.positionId.slice(-8)}`;
     const placedOrderIds: string[] = [];
     let failedSlices = 0;
@@ -838,23 +898,41 @@ export class OrderExecutionEngine {
     }
 
     const slMode: 'INITIAL' | 'BREAKEVEN' = params.breakevenActivated ? 'BREAKEVEN' : 'INITIAL';
-    const { triggerStr, limitStr } = this.computeBrokerSlPrices(
-      params.stopLossTriggerPrice,
-      params.contract.tickSize,
-      slMode
-    );
 
     const orderBook = await client.getOrderBook(session.clientId, session.sessionToken);
-    const pendingSlOrders = orderBook.filter(
-      (o) =>
-        o.exch === params.contract.exchange &&
-        o.tsym === params.contract.tradingSymbol &&
-        o.trantype === 'S' &&
-        ['TRIGGER_PENDING', 'OPEN', 'PENDING', 'OPEN PENDING'].includes((o.status ?? '').toUpperCase())
+    if (this.hasActiveNonSlSellExit(orderBook, params.contract.exchange, params.contract.tradingSymbol)) {
+      return { alreadyCovered: params.targetQuantity, newlyPlacedOrders: 0, failedSlices: 0 };
+    }
+
+    let liveNetQtyCap = params.targetQuantity;
+    let liveLtp: Decimal | null = null;
+    if (typeof client.getPositionBook === 'function') {
+      try {
+        const posBook = await client.getPositionBook(session.clientId, session.accountId, session.sessionToken);
+        const brokerPos = posBook.find((p) => p.exch === params.contract.exchange && p.tsym === params.contract.tradingSymbol);
+        const posNet = brokerPos ? Math.max(0, Number(brokerPos.netqty ?? 0)) : 0;
+        liveNetQtyCap = Math.min(params.targetQuantity, posNet);
+        if (brokerPos?.lp && Number(brokerPos.lp) > 0) {
+          liveLtp = new Decimal(brokerPos.lp);
+        }
+      } catch {
+        // fallback to targetQuantity if PositionBook call transiently fails
+      }
+    }
+
+    const { triggerStr, limitStr, invalidForLtp } = this.computeBrokerSlPrices(
+      params.stopLossTriggerPrice,
+      params.contract.tickSize,
+      slMode,
+      liveLtp
+    );
+
+    const pendingSlOrders = orderBook.filter((o) =>
+      this.isPendingSlOrder(o, params.contract.exchange, params.contract.tradingSymbol)
     );
 
     // Keep ALL existing slices of this leg aligned to the exact same updated average SL trigger & limit
-    if (client.modifyOrder) {
+    if (client.modifyOrder && !invalidForLtp) {
       for (const o of pendingSlOrders) {
         const curTrg = o.trgprc ? Number(o.trgprc).toFixed(2) : '';
         const curPrc = o.prc ? Number(o.prc).toFixed(2) : '';
@@ -898,7 +976,11 @@ export class OrderExecutionEngine {
 
     const alreadyCovered = pendingSlOrders.reduce((sum, o) => sum + Math.max(0, Number(o.qty ?? 0)), 0);
 
-    const missingQty = Math.max(0, params.targetQuantity - alreadyCovered);
+    if (liveNetQtyCap <= 0 || invalidForLtp) {
+      return { alreadyCovered, newlyPlacedOrders: 0, failedSlices: 0 };
+    }
+
+    const missingQty = Math.max(0, liveNetQtyCap - alreadyCovered);
     if (missingQty <= 0) {
       return { alreadyCovered, newlyPlacedOrders: 0, failedSlices: 0 };
     }
@@ -925,8 +1007,9 @@ export class OrderExecutionEngine {
 
   /**
    * Modifies all resting TRIGGER_PENDING / OPEN MYNT SL-LMT orders for a position upward to Breakeven
-   * when +30% activates (strictly < 10 orders/sec). If no resting SL order exists, places fresh SL-LMT orders
-   * after checking actual live broker netqty.
+   * when +30% activates (strictly < 10 orders/sec). Serialized per account+symbol so concurrent
+   * ticks/reconcilers never race or double-modify. If no resting SL order exists, places fresh SL-LMT
+   * orders after checking actual live broker netqty.
    */
   public async modifyBrokerStopLossToBreakeven(params: {
     accountSlot?: number;
@@ -937,6 +1020,23 @@ export class OrderExecutionEngine {
     breakevenPrice: Decimal;
     productType: string;
     slBufferPct?: Decimal;
+    currentOptionLtp?: Decimal | null;
+  }): Promise<{ modifiedCount: number; failedCount: number }> {
+    const slot = params.accountSlot ?? 1;
+    const key = `${slot}:${params.contract.exchange}:${params.contract.tradingSymbol}`;
+    return this.withSymbolSlLock(key, () => this.modifyBrokerStopLossToBreakevenUnlocked({ ...params, accountSlot: slot }));
+  }
+
+  private async modifyBrokerStopLossToBreakevenUnlocked(params: {
+    accountSlot?: number;
+    tradingMode: TradingMode;
+    positionId: string;
+    contract: VerifiedOptionContract;
+    openQuantity: number;
+    breakevenPrice: Decimal;
+    productType: string;
+    slBufferPct?: Decimal;
+    currentOptionLtp?: Decimal | null;
   }): Promise<{ modifiedCount: number; failedCount: number }> {
     if (params.tradingMode === 'PAPER' || params.openQuantity <= 0) {
       return { modifiedCount: 0, failedCount: 0 };
@@ -946,27 +1046,63 @@ export class OrderExecutionEngine {
     const { client, session } = this.getSlotContext(slot);
     if (!session) return { modifiedCount: 0, failedCount: 0 };
 
-    const { triggerStr, limitStr } = this.computeBrokerSlPrices(
-      params.breakevenPrice,
-      params.contract.tickSize,
-      'BREAKEVEN'
-    );
-
     let modifiedCount = 0;
     let failedCount = 0;
 
     try {
       const orderBook = await client.getOrderBook(session.clientId, session.sessionToken);
-      const pendingSlOrders = orderBook.filter(
-        (o) =>
-          o.exch === params.contract.exchange &&
-          o.tsym === params.contract.tradingSymbol &&
-          o.trantype === 'S' &&
-          ['TRIGGER_PENDING', 'OPEN', 'PENDING', 'OPEN PENDING'].includes((o.status ?? '').toUpperCase())
+      if (this.hasActiveNonSlSellExit(orderBook, params.contract.exchange, params.contract.tradingSymbol)) {
+        return { modifiedCount: 0, failedCount: 0 };
+      }
+
+      let liveLtp: Decimal | null = params.currentOptionLtp ?? null;
+      let brokerNetQty: number | null = null;
+      if (typeof client.getPositionBook === 'function') {
+        try {
+          const posBook = await client.getPositionBook(session.clientId, session.accountId, session.sessionToken);
+          const brokerPos = posBook.find((p) => p.exch === params.contract.exchange && p.tsym === params.contract.tradingSymbol);
+          brokerNetQty = brokerPos ? Math.max(0, Number(brokerPos.netqty ?? 0)) : 0;
+          if (!liveLtp && brokerPos?.lp && Number(brokerPos.lp) > 0) {
+            liveLtp = new Decimal(brokerPos.lp);
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
+      if (brokerNetQty !== null && brokerNetQty <= 0) {
+        return { modifiedCount: 0, failedCount: 0 };
+      }
+
+      const { triggerStr, limitStr, invalidForLtp } = this.computeBrokerSlPrices(
+        params.breakevenPrice,
+        params.contract.tickSize,
+        'BREAKEVEN',
+        liveLtp
+      );
+
+      if (invalidForLtp) {
+        await auditLogger.log(
+          'WARNING',
+          'BREAKEVEN',
+          `[ACC ${slot}] Skipped MYNT SL-LMT modification for ${params.contract.tradingSymbol}: live LTP ₹${liveLtp?.toFixed(2)} already <= breakeven SL ₹${limitStr}; market exit guard active.`,
+          { positionId: params.positionId, accountSlot: slot }
+        );
+        return { modifiedCount: 0, failedCount: 0 };
+      }
+
+      const pendingSlOrders = orderBook.filter((o) =>
+        this.isPendingSlOrder(o, params.contract.exchange, params.contract.tradingSymbol)
       );
 
       if (pendingSlOrders.length > 0 && client.modifyOrder) {
         for (const o of pendingSlOrders) {
+          const curTrg = o.trgprc ? Number(o.trgprc).toFixed(2) : '';
+          const curPrc = o.prc ? Number(o.prc).toFixed(2) : '';
+          if (curTrg === triggerStr && curPrc === limitStr) {
+            modifiedCount += 1;
+            continue;
+          }
           try {
             await this.enforceOrderRateLimit(slot);
             const res = await client.modifyOrder(
@@ -1024,13 +1160,11 @@ export class OrderExecutionEngine {
       }
 
       // No resting SL orders found on MYNT (e.g. after restart) -> verify broker netqty and place fresh BE SL-LMT
-      const posBook = await client.getPositionBook(session.clientId, session.accountId, session.sessionToken);
-      const brokerPos = posBook.find((p) => p.exch === params.contract.exchange && p.tsym === params.contract.tradingSymbol);
-      const brokerNetQty = brokerPos ? Math.max(0, Number(brokerPos.netqty ?? 0)) : 0;
-      const qtyToProtect = Math.min(params.openQuantity, brokerNetQty);
+      const effectiveQty = brokerNetQty ?? 0;
+      const qtyToProtect = Math.min(params.openQuantity, effectiveQty);
 
       if (qtyToProtect > 0) {
-        const placed = await this.placeBrokerStopLossOrders({
+        const placed = await this.placeBrokerStopLossSlicesUnlocked({
           accountSlot: slot,
           tradingMode: params.tradingMode,
           positionId: params.positionId,
@@ -1062,6 +1196,23 @@ export class OrderExecutionEngine {
    * the live broker PositionBook netqty so we NEVER get stuck, double-sell, or accidentally buy more after SL hits.
    */
   public async cancelAllBrokerStopLossOrders(params: {
+    accountSlot?: number;
+    tradingMode: TradingMode;
+    exchange: string;
+    tradingSymbol: string;
+  }): Promise<{
+    cancelledCount: number;
+    cancelledBuyCount: number;
+    remainingPendingCount: number;
+    brokerNetQty: number | null;
+    brokerSellAvgPrice: Decimal | null;
+  }> {
+    const slot = params.accountSlot ?? 1;
+    const key = `${slot}:${params.exchange}:${params.tradingSymbol}`;
+    return this.withSymbolSlLock(key, () => this.cancelAllBrokerStopLossOrdersUnlocked({ ...params, accountSlot: slot }));
+  }
+
+  private async cancelAllBrokerStopLossOrdersUnlocked(params: {
     accountSlot?: number;
     tradingMode: TradingMode;
     exchange: string;

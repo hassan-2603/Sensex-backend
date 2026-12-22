@@ -29,6 +29,7 @@ export class SensexStrategyEngine extends EventEmitter {
     reconcileTimer = null;
     lastEvaluatedCandleMs = null;
     exitingPositionIds = new Set();
+    promotingBreakevenIds = new Set();
     exitRetryCount = 0;
     maxExitRetries = 5;
     startedAt = Date.now();
@@ -60,7 +61,14 @@ export class SensexStrategyEngine extends EventEmitter {
         this.multiStrikeService = multiStrikeService;
         this.wireMarketEvents();
         this.reconciliation.setOnPositionSynced(async (synced) => {
-            if (this.entryInProgress || this.exitingPositionIds.size > 0 || this.exitingPositionIds.has(synced.positionId)) {
+            if (this.entryInProgress ||
+                this.exitingPositionIds.size > 0 ||
+                this.exitingPositionIds.has(synced.positionId) ||
+                this.promotingBreakevenIds.has(synced.positionId)) {
+                return;
+            }
+            const ist = getIstParts(this.clock.now());
+            if (ist.minutesSinceMidnight >= 15 * 60 + 15) {
                 return;
             }
             this.marketData.addActivePositionToken(synced.token);
@@ -1327,73 +1335,91 @@ export class SensexStrategyEngine extends EventEmitter {
                     breakevenActivated: pos.breakevenActivated,
                 };
                 const evalRes = evaluateOptionPremiumTick(slState, sample.ltp);
-                if (evalRes.breakevenJustActivated) {
+                if (evalRes.breakevenJustActivated && !this.promotingBreakevenIds.has(pos.id)) {
                     const triggeredByAtm = await this.isAtmPosition(pos);
                     const allSameDayOpen = triggeredByAtm
                         ? await prisma.positions.findMany({ where: { tradingDate: pos.tradingDate, isOpen: true } })
                         : [pos];
-                    const legsToPromote = triggeredByAtm
+                    const legsToPromote = (triggeredByAtm
                         ? allSameDayOpen.filter((leg) => (leg.accountSlot ?? 1) === slot && !leg.breakevenActivated)
-                        : [pos];
-                    const nowTime = this.clock.now();
-                    await prisma.$transaction([
-                        ...legsToPromote.map((leg) => {
+                        : [pos]).filter((leg) => !this.promotingBreakevenIds.has(leg.id) && !this.exitingPositionIds.has(leg.id));
+                    if (legsToPromote.length === 0) {
+                        continue;
+                    }
+                    for (const leg of legsToPromote) {
+                        this.promotingBreakevenIds.add(leg.id);
+                    }
+                    try {
+                        const nowTime = this.clock.now();
+                        await prisma.$transaction([
+                            ...legsToPromote.map((leg) => {
+                                const legEntry = new Decimal(leg.averageEntryPrice.toString());
+                                const legCurrentSl = new Decimal(leg.activeStopLoss.toString());
+                                const nextSl = Decimal.max(legCurrentSl, legEntry);
+                                return prisma.positions.update({
+                                    where: { id: leg.id },
+                                    data: {
+                                        activeStopLoss: nextSl.toFixed(4),
+                                        breakevenActivated: true,
+                                        breakevenActivatedAt: nowTime,
+                                        ...(leg.id === pos.id ? { lastOptionLtp: sample.ltp.toFixed(4) } : {}),
+                                    },
+                                });
+                            }),
+                            prisma.strategyState.update({
+                                where: { strategyId: 'SENSEX_MOMENTUM_V1' },
+                                data: { status: 'BREAKEVEN_ACTIVE' },
+                            }),
+                        ]);
+                        await this.calendarService.recordBreakevenActivated(pos.tradingDate, evalRes.nextState.activeStopLoss, nowTime);
+                        await auditLogger.log('SUCCESS', 'BREAKEVEN', triggeredByAtm
+                            ? `[ACC ${slot}] ATM Breakeven activated by ${pos.tradingSymbol} (LTP ₹${sample.ltp.toFixed(2)} >= ₹${slState.breakevenTriggerPrice.toFixed(2)}). Moved ALL ${legsToPromote.length} open leg(s) in Account ${slot} to Entry breakeven SL.`
+                            : `[ACC ${slot}] Breakeven activated for non-ATM leg ${pos.tradingSymbol} (LTP ₹${sample.ltp.toFixed(2)} >= ₹${slState.breakevenTriggerPrice.toFixed(2)}). SL moved to Entry ₹${evalRes.nextState.activeStopLoss.toFixed(2)}.`, { accountSlot: slot, triggeringPositionId: pos.id, triggeredByAtm, promotedSymbols: legsToPromote.map((l) => l.tradingSymbol) });
+                        const cfgForBe = await prisma.strategyConfigurations.findUnique({ where: { strategyId: 'SENSEX_MOMENTUM_V1' } });
+                        const cachedContracts = this.marketData.instrumentMaster.getCachedContracts();
+                        for (const leg of legsToPromote) {
                             const legEntry = new Decimal(leg.averageEntryPrice.toString());
                             const legCurrentSl = new Decimal(leg.activeStopLoss.toString());
                             const nextSl = Decimal.max(legCurrentSl, legEntry);
-                            return prisma.positions.update({
-                                where: { id: leg.id },
-                                data: {
-                                    activeStopLoss: nextSl.toFixed(4),
-                                    breakevenActivated: true,
-                                    breakevenActivatedAt: nowTime,
-                                    ...(leg.id === pos.id ? { lastOptionLtp: sample.ltp.toFixed(4) } : {}),
+                            const cachedBeContract = cachedContracts.find((c) => c.token === leg.token && c.exchange === leg.exchange);
+                            const legLiveLtp = leg.id === pos.id
+                                ? sample.ltp
+                                : this.marketData.getOptionQuoteByToken?.(leg.token)?.ltp ??
+                                    (leg.lastOptionLtp ? new Decimal(leg.lastOptionLtp.toString()) : null);
+                            await this.orderEngine.modifyBrokerStopLossToBreakeven({
+                                accountSlot: leg.accountSlot ?? slot,
+                                tradingMode: leg.tradingMode,
+                                positionId: leg.id,
+                                contract: {
+                                    id: leg.contractId ?? undefined,
+                                    underlying: 'SENSEX',
+                                    exchange: leg.exchange,
+                                    token: leg.token,
+                                    tradingSymbol: leg.tradingSymbol,
+                                    optionType: leg.optionType,
+                                    strike: leg.strike,
+                                    expiryDate: leg.expiry,
+                                    isWeekly: true,
+                                    lotSize: leg.lotSize,
+                                    freezeQty: cachedBeContract?.freezeQty ?? DEFAULT_BFO_SENSEX_FREEZE_QTY,
+                                    tickSize: cachedBeContract?.tickSize ?? new Decimal('0.05'),
+                                    isEnabled: true,
+                                    verifiedAt: new Date(),
                                 },
+                                openQuantity: leg.openQuantity,
+                                breakevenPrice: nextSl,
+                                productType: cfgForBe?.productType ?? 'M',
+                                slBufferPct: cfgForBe ? new Decimal(cfgForBe.marketableLimitBufferPct.toString()) : new Decimal(2),
+                                currentOptionLtp: legLiveLtp,
                             });
-                        }),
-                        prisma.strategyState.update({
-                            where: { strategyId: 'SENSEX_MOMENTUM_V1' },
-                            data: { status: 'BREAKEVEN_ACTIVE' },
-                        }),
-                    ]);
-                    await this.calendarService.recordBreakevenActivated(pos.tradingDate, evalRes.nextState.activeStopLoss, nowTime);
-                    await auditLogger.log('SUCCESS', 'BREAKEVEN', triggeredByAtm
-                        ? `[ACC ${slot}] ATM Breakeven activated by ${pos.tradingSymbol} (LTP ₹${sample.ltp.toFixed(2)} >= ₹${slState.breakevenTriggerPrice.toFixed(2)}). Moved ALL ${legsToPromote.length} open leg(s) in Account ${slot} to Entry breakeven SL.`
-                        : `[ACC ${slot}] Breakeven activated for non-ATM leg ${pos.tradingSymbol} (LTP ₹${sample.ltp.toFixed(2)} >= ₹${slState.breakevenTriggerPrice.toFixed(2)}). SL moved to Entry ₹${evalRes.nextState.activeStopLoss.toFixed(2)}.`, { accountSlot: slot, triggeringPositionId: pos.id, triggeredByAtm, promotedSymbols: legsToPromote.map((l) => l.tradingSymbol) });
-                    const cfgForBe = await prisma.strategyConfigurations.findUnique({ where: { strategyId: 'SENSEX_MOMENTUM_V1' } });
-                    const cachedContracts = this.marketData.instrumentMaster.getCachedContracts();
-                    for (const leg of legsToPromote) {
-                        const legEntry = new Decimal(leg.averageEntryPrice.toString());
-                        const legCurrentSl = new Decimal(leg.activeStopLoss.toString());
-                        const nextSl = Decimal.max(legCurrentSl, legEntry);
-                        const cachedBeContract = cachedContracts.find((c) => c.token === leg.token && c.exchange === leg.exchange);
-                        await this.orderEngine.modifyBrokerStopLossToBreakeven({
-                            accountSlot: leg.accountSlot ?? slot,
-                            tradingMode: leg.tradingMode,
-                            positionId: leg.id,
-                            contract: {
-                                id: leg.contractId ?? undefined,
-                                underlying: 'SENSEX',
-                                exchange: leg.exchange,
-                                token: leg.token,
-                                tradingSymbol: leg.tradingSymbol,
-                                optionType: leg.optionType,
-                                strike: leg.strike,
-                                expiryDate: leg.expiry,
-                                isWeekly: true,
-                                lotSize: leg.lotSize,
-                                freezeQty: cachedBeContract?.freezeQty ?? DEFAULT_BFO_SENSEX_FREEZE_QTY,
-                                tickSize: cachedBeContract?.tickSize ?? new Decimal('0.05'),
-                                isEnabled: true,
-                                verifiedAt: new Date(),
-                            },
-                            openQuantity: leg.openQuantity,
-                            breakevenPrice: nextSl,
-                            productType: cfgForBe?.productType ?? 'M',
-                            slBufferPct: cfgForBe ? new Decimal(cfgForBe.marketableLimitBufferPct.toString()) : new Decimal(2),
-                        });
+                        }
+                        await this.emitStateSnapshot();
                     }
-                    await this.emitStateSnapshot();
+                    finally {
+                        for (const leg of legsToPromote) {
+                            this.promotingBreakevenIds.delete(leg.id);
+                        }
+                    }
                 }
                 else {
                     await prisma.positions.update({

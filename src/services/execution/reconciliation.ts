@@ -308,6 +308,7 @@ export class ReconciliationService {
             filledQuantity: filledQty,
             pendingQuantity: Math.max(0, lo.requestedQuantity - filledQty),
             averageFillPrice: bo.avgprc && Number(bo.avgprc) > 0 ? new Decimal(bo.avgprc).toFixed(4) : lo.averageFillPrice,
+            ...(bo.rejreason ? { rejectionReason: bo.rejreason } : {}),
           },
         });
       }
