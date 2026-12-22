@@ -128,6 +128,7 @@ export class SensexStrategyEngine extends EventEmitter {
   private lastOpenRefFetchMs = 0;
   private lastFastEntryReconMs = 0;
   private entryInProgress = false;
+  private tickInFlight = false;
   private lastAutoLoginSlotKey: string | null = null;
   private autoLoginPendingForDate: string | null = null;
   private autoLoginInFlight = false;
@@ -147,6 +148,9 @@ export class SensexStrategyEngine extends EventEmitter {
     super();
     this.wireMarketEvents();
     this.reconciliation.setOnPositionSynced(async (synced) => {
+      if (this.entryInProgress || this.exitingPositionIds.size > 0 || this.exitingPositionIds.has(synced.positionId)) {
+        return;
+      }
       this.marketData.addActivePositionToken(synced.token);
       this.marketData.zebuWs.subscribe(synced.exchange, synced.token);
 
@@ -502,7 +506,10 @@ export class SensexStrategyEngine extends EventEmitter {
    * - Updates SystemHealth heartbeat
    */
   async tickClockLoop(): Promise<void> {
-    const now = this.clock.now();
+    if (this.tickInFlight) return;
+    this.tickInFlight = true;
+    try {
+      const now = this.clock.now();
     const today = getIstDateString(now);
     const ist = getIstParts(now);
 
@@ -565,8 +572,13 @@ export class SensexStrategyEngine extends EventEmitter {
     }
 
     // Fast 5-second reconciliation while any strategy ENTRY BUY order is still OPEN/PENDING on Zebu
-    // OR while multiple legs are open (skipped while entryInProgress so it never races with entry DB inserts!)
-    if (activeSession && !this.entryInProgress && Date.now() - this.lastFastEntryReconMs >= 5000) {
+    // OR while multiple legs are open (skipped while entryInProgress or any exit is active!)
+    if (
+      activeSession &&
+      !this.entryInProgress &&
+      this.exitingPositionIds.size === 0 &&
+      Date.now() - this.lastFastEntryReconMs >= 5000
+    ) {
       const [pendingEntryCount, openLegCount] = await Promise.all([
         prisma.orders.count({
           where: {
@@ -704,6 +716,9 @@ export class SensexStrategyEngine extends EventEmitter {
     // 4. Reflect emergency stop / stale feed / broker disconnect status when waiting
     if (config.emergencyStopActive && state.status !== 'EMERGENCY_STOP') {
       await this.updateStatus('EMERGENCY_STOP');
+    }
+    } finally {
+      this.tickInFlight = false;
     }
   }
 

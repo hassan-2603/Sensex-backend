@@ -210,6 +210,22 @@ export class ReconciliationService {
         : undefined;
       if (localMatch && localMatch.openQuantity >= brokerNetQty) continue;
 
+      const hasActiveExitInFlight =
+        localPendingOrders.some(
+          (o) =>
+            o.brokerTradingSymbol === bp.tsym &&
+            o.transactionType === 'SELL' &&
+            ['EXIT_INITIAL_SL', 'EXIT_BREAKEVEN', 'EXIT_TIME_15_15', 'EXIT_MANUAL', 'EXIT_EMERGENCY'].includes(o.purpose)
+        ) ||
+        orderBook.some(
+          (o) =>
+            o.exch === 'BFO' &&
+            o.tsym === bp.tsym &&
+            String(o.trantype ?? '').toUpperCase() === 'S' &&
+            ['OPEN', 'PENDING', 'PARTIALLY_FILLED'].includes(o.status.toUpperCase())
+        );
+      if (hasActiveExitInFlight) continue;
+
       const strategyEntryOrders = await prisma.orders.findMany({
         where: {
           tradingDate,
