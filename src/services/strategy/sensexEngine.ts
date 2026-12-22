@@ -160,31 +160,33 @@ export class SensexStrategyEngine extends EventEmitter {
         .find((c) => c.token === synced.token && c.exchange === synced.exchange);
 
       const posRow = await prisma.positions.findUnique({ where: { id: synced.positionId } });
-      await this.orderEngine.ensureBrokerStopLossCoverage({
-        tradingMode: synced.tradingMode,
-        tradingDayId: posRow?.tradingDayId,
-        tradingDate: posRow?.tradingDate,
-        positionId: synced.positionId,
-        contract: {
-          underlying: 'SENSEX',
-          exchange: synced.exchange,
-          token: synced.token,
-          tradingSymbol: synced.tradingSymbol,
-          optionType: synced.optionType,
-          strike: synced.strike,
-          expiryDate: synced.expiry,
-          isWeekly: true,
-          lotSize: synced.lotSize,
-          freezeQty: cached?.freezeQty ?? DEFAULT_BFO_SENSEX_FREEZE_QTY,
-          tickSize: cached?.tickSize ?? new Decimal('0.05'),
-          isEnabled: true,
-          verifiedAt: new Date(),
-        },
-        targetQuantity: synced.openQuantity,
-        stopLossTriggerPrice: synced.activeStopLoss,
-        breakevenActivated: synced.breakevenActivated,
-        productType: cfg?.productType ?? 'M',
-      });
+      if (!this.isManualSlOverrideActive(posRow?.tradingDate)) {
+        await this.orderEngine.ensureBrokerStopLossCoverage({
+          tradingMode: synced.tradingMode,
+          tradingDayId: posRow?.tradingDayId,
+          tradingDate: posRow?.tradingDate,
+          positionId: synced.positionId,
+          contract: {
+            underlying: 'SENSEX',
+            exchange: synced.exchange,
+            token: synced.token,
+            tradingSymbol: synced.tradingSymbol,
+            optionType: synced.optionType,
+            strike: synced.strike,
+            expiryDate: synced.expiry,
+            isWeekly: true,
+            lotSize: synced.lotSize,
+            freezeQty: cached?.freezeQty ?? DEFAULT_BFO_SENSEX_FREEZE_QTY,
+            tickSize: cached?.tickSize ?? new Decimal('0.05'),
+            isEnabled: true,
+            verifiedAt: new Date(),
+          },
+          targetQuantity: synced.openQuantity,
+          stopLossTriggerPrice: synced.activeStopLoss,
+          breakevenActivated: synced.breakevenActivated,
+          productType: cfg?.productType ?? 'M',
+        });
+      }
 
       await this.emitStateSnapshot();
     });
@@ -195,10 +197,14 @@ export class SensexStrategyEngine extends EventEmitter {
       const closedPos = await prisma.positions.findUnique({ where: { id: info.positionId } });
       const wasAtm = closedPos ? await this.isAtmPosition(closedPos) : false;
       await this.closePosition(info.positionId, info.exitReason, info.brokerSellAvgPrice ?? undefined);
-      if (wasAtm) {
+      if (wasAtm && !this.isManualSlOverrideActive(info.tradingDate)) {
         await this.closeRemainingSiblingPositions(info.tradingDate, info.positionId, info.exitReason, info.tradingSymbol);
       }
     });
+  }
+
+  private isManualSlOverrideActive(tradingDate?: string | null): boolean {
+    return Boolean(env.MANUAL_SL_OVERRIDE_DATE && tradingDate && tradingDate === env.MANUAL_SL_OVERRIDE_DATE);
   }
 
   private wireMarketEvents(): void {
@@ -1482,6 +1488,17 @@ export class SensexStrategyEngine extends EventEmitter {
 
     for (const pos of matchingPositions) {
       if (this.exitingPositionIds.has(pos.id)) continue;
+      if (this.isManualSlOverrideActive(pos.tradingDate)) {
+        await prisma.positions.update({
+          where: { id: pos.id },
+          data: { lastOptionLtp: sample.ltp.toFixed(4) },
+        });
+        if (Date.now() - this.lastPositionEmitMs >= 150) {
+          this.lastPositionEmitMs = Date.now();
+          await this.emitStateSnapshot();
+        }
+        continue;
+      }
       const slState: OptionStopLossState = {
         entryPrice: new Decimal(pos.averageEntryPrice.toString()),
         initialStopLoss: new Decimal(pos.initialStopLoss.toString()),

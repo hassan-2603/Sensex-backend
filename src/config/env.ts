@@ -17,6 +17,7 @@ const envSchema = z.object({
   INTERNAL_API_SECRET: z.string().min(8).default('dev-internal-secret-change-in-prod'),
   ENFORCE_API_AUTH: z.enum(['true', 'false']).default('false'),
   EXCHANGE_HOLIDAYS: z.string().default(''),
+  MANUAL_SL_OVERRIDE_DATE: z.string().default(''),
   ZEBU_REST_BASE_URL: z.string().url().default('https://go.mynt.in/NorenWClientTP'),
   ZEBU_WS_URL: z.string().default('wss://go.mynt.in/NorenWSTP/'),
   ZEBU_APK_VERSION: z.string().default('1.0.0'),
