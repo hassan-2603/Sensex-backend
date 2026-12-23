@@ -783,4 +783,54 @@ describe('Four Parallel Zebu Accounts Execution Suite', () => {
     const executableAfterPause = await manager.getExecutableAccounts('LIVE_AUTO');
     expect(executableAfterPause.map((a) => a.accountSlot)).toEqual([2]);
   });
+
+  it('always accepts reduced Zebu live netqty on partial SL or manual partial exit without triggering RECONCILIATION_REQUIRED', async () => {
+    const brokerOrders: any[] = [
+      { norenordno: 'SL_ACC1_1', exch: 'BFO', tsym: SAMPLE_CONTRACT.tradingSymbol, qty: '580', trantype: 'S', prctyp: 'SL-LMT', status: 'CANCELED', prd: 'M' },
+    ];
+    const brokerPositions: any[] = [
+      { exch: 'BFO', tsym: SAMPLE_CONTRACT.tradingSymbol, netqty: '400', lp: '110.00' },
+    ];
+    const clients = {
+      1: makeSlotClient(1, { brokerOrders, brokerPositions }),
+      2: makeSlotClient(2),
+      3: makeSlotClient(3),
+      4: makeSlotClient(4),
+    };
+    const { reconciliation } = buildSystem(clients, {
+      1: { margin: '200000' },
+      2: { connected: false },
+      3: { connected: false },
+      4: { connected: false },
+    });
+
+    positionsStore.set('pos_partial_close_acc1', {
+      id: 'pos_partial_close_acc1',
+      accountSlot: 1,
+      tradingDate: TODAY_IST,
+      isOpen: true,
+      isSimulated: false,
+      exchange: 'BFO',
+      token: SAMPLE_CONTRACT.token,
+      tradingSymbol: SAMPLE_CONTRACT.tradingSymbol,
+      optionType: 'CE',
+      strike: 83500,
+      expiry: '2026-12-24',
+      lotSize: 20,
+      lots: 29,
+      openQuantity: 580,
+      totalEntryQuantity: 580,
+      averageEntryPrice: '100.0000',
+      initialStopLoss: '50.0000',
+      activeStopLoss: '50.0000',
+      breakevenTriggerPrice: '130.0000',
+      breakevenActivated: false,
+    });
+
+    const summary = await reconciliation.reconcile(TODAY_IST);
+    expect(summary.healthy).toBe(true);
+    expect(summary.mismatches).toEqual([]);
+    expect(positionsStore.get('pos_partial_close_acc1')?.openQuantity).toBe(400);
+    expect(clients[1].placeOrder).not.toHaveBeenCalled();
+  });
 });

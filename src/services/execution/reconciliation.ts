@@ -335,7 +335,7 @@ export class ReconciliationService {
       const closedMatch = !localMatch
         ? allTodayLivePositions.find((lp) => !lp.isOpen && lp.tradingSymbol === bp.tsym)
         : undefined;
-      if (localMatch && localMatch.openQuantity >= brokerNetQty) continue;
+      if (localMatch && localMatch.openQuantity === brokerNetQty) continue;
 
       const hasActiveExitInFlight =
         localPendingOrders.some(
@@ -352,6 +352,29 @@ export class ReconciliationService {
             ['OPEN', 'PENDING', 'PARTIALLY_FILLED'].includes(o.status.toUpperCase())
         );
       if (hasActiveExitInFlight) continue;
+
+      // If Zebu live netqty decreased (e.g. partial MYNT SL execution or manual partial exit on MYNT),
+      // always accept Zebu's live quantity without triggering RECONCILIATION_REQUIRED or placing extra SL orders.
+      if (localMatch && brokerNetQty < localMatch.openQuantity) {
+        const lotSize = localMatch.lotSize > 0 ? localMatch.lotSize : 20;
+        await prisma.positions.update({
+          where: { id: localMatch.id },
+          data: {
+            openQuantity: brokerNetQty,
+            lots: Math.ceil(brokerNetQty / lotSize),
+            ...(bp.lp && Number(bp.lp) > 0 ? { lastOptionLtp: new Decimal(bp.lp).toFixed(4) } : {}),
+          },
+        });
+        didAutoSyncPosition = true;
+        await auditLogger.log(
+          'INFO',
+          'RECONCILIATION',
+          `[ACC ${accountSlot}] Accepted Zebu live netqty=${brokerNetQty} for ${localMatch.tradingSymbol} (updated openQuantity from ${localMatch.openQuantity} -> ${brokerNetQty}).`,
+          { accountSlot, positionId: localMatch.id, previousQty: localMatch.openQuantity, syncedQty: brokerNetQty },
+          tradingDate
+        );
+        continue;
+      }
 
       const strategyEntryOrders = (
         await prisma.orders.findMany({
@@ -534,7 +557,7 @@ export class ReconciliationService {
         if (this.onPositionSynced && !localMatch.breakevenActivated && brokerNetQty > 0) {
           const hasPendingBuy = brokerPendingOrders.some((o) => o.tsym === bp.tsym && o.trantype === 'B');
           if (!hasPendingBuy) {
-            const hasOrderBookSl = orderBook.some(
+            let hasSlHistory = orderBook.some(
               (o) =>
                 o.exch === bp.exch &&
                 o.tsym === bp.tsym &&
@@ -542,7 +565,26 @@ export class ReconciliationService {
                 String(o.prctyp ?? '').toUpperCase().startsWith('SL') &&
                 String(o.status ?? '').toUpperCase() !== 'REJECTED'
             );
-            if (!hasOrderBookSl) {
+            if (!hasSlHistory) {
+              try {
+                const dbSlRows = await prisma.orders.findMany({
+                  where: {
+                    accountSlot,
+                    tradingDate,
+                    brokerTradingSymbol: bp.tsym,
+                    transactionType: 'SELL',
+                    priceType: 'SL-LMT',
+                    purpose: { in: ['EXIT_INITIAL_SL', 'EXIT_BREAKEVEN'] },
+                    status: { in: ['OPEN', 'PARTIALLY_FILLED', 'COMPLETE', 'CANCELLED'] },
+                  },
+                  select: { id: true },
+                });
+                hasSlHistory = dbSlRows.length > 0;
+              } catch {
+                // ignore in DB mocks without filter
+              }
+            }
+            if (!hasSlHistory) {
               await this.onPositionSynced({
                 positionId: localMatch.id,
                 accountSlot,
