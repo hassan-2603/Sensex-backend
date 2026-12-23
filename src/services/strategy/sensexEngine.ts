@@ -1235,18 +1235,17 @@ export class SensexStrategyEngine extends EventEmitter {
 
               this.marketData.setActivePositionToken(contract.token);
 
-              await this.orderEngine.placeBrokerStopLossOrders({
+              await this.orderEngine.ensureBrokerStopLossCoverage({
                 accountSlot: slot,
                 tradingMode: config.tradingMode,
                 tradingDayId: tradingDay.id,
                 tradingDate: today,
                 positionId: position.id,
                 contract,
-                quantity: totalFilledQty,
+                targetQuantity: totalFilledQty,
                 stopLossTriggerPrice: slState.initialStopLoss,
+                breakevenActivated: false,
                 productType: config.productType,
-                slBufferPct: new Decimal(config.marketableLimitBufferPct.toString()),
-                label: 'Initial',
               });
 
               const actualCommitted = slState.entryPrice.mul(totalFilledQty).plus(allocation.estimatedCharges);
@@ -1792,6 +1791,7 @@ export class SensexStrategyEngine extends EventEmitter {
                 await this.orderEngine.modifyBrokerStopLossToBreakeven({
                   accountSlot: leg.accountSlot ?? slot,
                   tradingMode: leg.tradingMode,
+                  tradingDate: leg.tradingDate,
                   positionId: leg.id,
                   contract: {
                     id: leg.contractId ?? undefined,

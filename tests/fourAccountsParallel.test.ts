@@ -75,9 +75,27 @@ vi.mock('../src/db/prisma.js', () => ({
           if (where?.accountSlot !== undefined && o.accountSlot !== where.accountSlot) return false;
           if (where?.tradingDate !== undefined && o.tradingDate !== where.tradingDate) return false;
           if (where?.positionId !== undefined && o.positionId !== where.positionId) return false;
+          if (where?.brokerTradingSymbol !== undefined && o.brokerTradingSymbol !== where.brokerTradingSymbol) return false;
+          if (where?.transactionType !== undefined && o.transactionType !== where.transactionType) return false;
+          if (where?.priceType !== undefined && o.priceType !== where.priceType) return false;
+          if (where?.purpose?.in && !where.purpose.in.includes(o.purpose)) return false;
+          if (where?.purpose !== undefined && typeof where.purpose === 'string' && o.purpose !== where.purpose) return false;
           if (where?.status?.in && !where.status.in.includes(o.status)) return false;
           return true;
         });
+      }),
+      upsert: vi.fn(async ({ where, create, update }: any) => {
+        for (const [id, existing] of ordersStore.entries()) {
+          if (where?.idempotencyKey && existing.idempotencyKey === where.idempotencyKey) {
+            const next = { ...existing, ...update };
+            ordersStore.set(id, next);
+            return next;
+          }
+        }
+        const id = `ord_${ordersStore.size + 1}`;
+        const row = { id, submittedAt: new Date(), ...create };
+        ordersStore.set(id, row);
+        return row;
       }),
       create: vi.fn(async ({ data }: any) => {
         for (const existing of ordersStore.values()) {

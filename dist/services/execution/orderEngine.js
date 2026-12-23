@@ -32,6 +32,7 @@ export class OrderExecutionEngine {
     zebuAccount;
     rateLimitersBySlot = new Map(); // Strictly < 10 orders/sec PER account
     slLockBySymbol = new Map();
+    breakevenSyncedPositions = new Set();
     constructor(brokerClient, zebuAccount) {
         this.brokerClient = brokerClient;
         this.zebuAccount = zebuAccount;
@@ -538,6 +539,82 @@ export class OrderExecutionEngine {
             return prctyp === 'MKT' || prctyp === 'LMT';
         });
     }
+    async hasPendingBuyOrders(orderBook, slot, tradingDate, exchange, tradingSymbol) {
+        const hasBrokerPendingBuy = orderBook.some((o) => {
+            if (o.exch !== exchange || o.tsym !== tradingSymbol || o.trantype !== 'B')
+                return false;
+            return OrderExecutionEngine.PENDING_ORDER_STATUSES.has((o.status ?? '').toUpperCase());
+        });
+        if (hasBrokerPendingBuy)
+            return true;
+        if (tradingDate) {
+            try {
+                const dbPendingBuy = await prisma.orders.findMany({
+                    where: {
+                        accountSlot: slot,
+                        tradingDate,
+                        brokerTradingSymbol: tradingSymbol,
+                        transactionType: 'BUY',
+                        purpose: 'ENTRY',
+                        status: { in: ['PENDING', 'OPEN', 'PARTIALLY_FILLED', 'TIMEOUT_RECONCILING'] },
+                    },
+                    select: { id: true },
+                });
+                if (dbPendingBuy.length > 0)
+                    return true;
+            }
+            catch {
+                // Ignore in DB-less unit tests
+            }
+        }
+        return false;
+    }
+    /**
+     * Returns total MYNT SL-LMT quantity already dispatched (pending, completed, OR manually cancelled on MYNT).
+     * Counting cancelled/previous SL orders ensures we NEVER re-send SL orders once removed manually on MYNT,
+     * and strictly enforces at most 1 SL-LMT allocation per 1 filled quantity.
+     */
+    async getPreviouslyDispatchedSlQty(orderBook, slot, tradingDate, exchange, tradingSymbol) {
+        const dispatchedStatuses = new Set([
+            ...OrderExecutionEngine.PENDING_ORDER_STATUSES,
+            'CANCELED',
+            'CANCELLED',
+            'COMPLETE',
+            'PARTIALLY_FILLED',
+        ]);
+        const orderBookSlQty = orderBook
+            .filter((o) => {
+            if (o.exch !== exchange || o.tsym !== tradingSymbol || o.trantype !== 'S')
+                return false;
+            const prctyp = (o.prctyp ?? '').toUpperCase();
+            if (prctyp && prctyp !== 'SL-LMT' && prctyp !== 'SL-MKT')
+                return false;
+            return dispatchedStatuses.has((o.status ?? '').toUpperCase());
+        })
+            .reduce((sum, o) => sum + Math.max(0, Number(o.qty ?? 0)), 0);
+        let dbSlQty = 0;
+        if (tradingDate) {
+            try {
+                const rows = await prisma.orders.findMany({
+                    where: {
+                        accountSlot: slot,
+                        tradingDate,
+                        brokerTradingSymbol: tradingSymbol,
+                        transactionType: 'SELL',
+                        priceType: 'SL-LMT',
+                        purpose: { in: ['EXIT_INITIAL_SL', 'EXIT_BREAKEVEN'] },
+                        status: { in: ['OPEN', 'PARTIALLY_FILLED', 'COMPLETE', 'CANCELLED'] },
+                    },
+                    select: { requestedQuantity: true },
+                });
+                dbSlQty = rows.reduce((sum, r) => sum + Math.max(0, r.requestedQuantity), 0);
+            }
+            catch {
+                // Ignore in DB-less unit tests
+            }
+        }
+        return Math.max(orderBookSlQty, dbSlQty);
+    }
     /**
      * Places exchange-side resting SL-LMT SELL orders on Zebu MYNT immediately after entry fill,
      * sliced by exchange freeze quantity (<= 1,000 units) and strictly rate-limited (< 10 orders/sec).
@@ -667,6 +744,11 @@ export class OrderExecutionEngine {
         if (this.hasActiveNonSlSellExit(orderBook, params.contract.exchange, params.contract.tradingSymbol)) {
             return { alreadyCovered: params.targetQuantity, newlyPlacedOrders: 0, failedSlices: 0 };
         }
+        // Rule: Wait until NO pending ENTRY BUY orders remain for this leg before sending Initial MYNT SL-LMT
+        const hasPendingBuys = await this.hasPendingBuyOrders(orderBook, slot, params.tradingDate, params.contract.exchange, params.contract.tradingSymbol);
+        if (hasPendingBuys) {
+            return { alreadyCovered: 0, newlyPlacedOrders: 0, failedSlices: 0 };
+        }
         let liveNetQtyCap = params.targetQuantity;
         let liveLtp = null;
         if (typeof client.getPositionBook === 'function') {
@@ -686,7 +768,8 @@ export class OrderExecutionEngine {
         const { triggerStr, limitStr, invalidForLtp } = this.computeBrokerSlPrices(params.stopLossTriggerPrice, params.contract.tickSize, slMode, liveLtp);
         const pendingSlOrders = orderBook.filter((o) => this.isPendingSlOrder(o, params.contract.exchange, params.contract.tradingSymbol));
         // Keep ALL existing slices of this leg aligned to the exact same updated average SL trigger & limit
-        if (client.modifyOrder && !invalidForLtp) {
+        // (only for active pending slices while Initial SL is syncing; never re-places cancelled/removed orders)
+        if (client.modifyOrder && !invalidForLtp && slMode === 'INITIAL') {
             for (const o of pendingSlOrders) {
                 const curTrg = o.trgprc ? Number(o.trgprc).toFixed(2) : '';
                 const curPrc = o.prc ? Number(o.prc).toFixed(2) : '';
@@ -710,7 +793,7 @@ export class OrderExecutionEngine {
                                 await prisma.orders.updateMany({
                                     where: { brokerOrderId: o.norenordno, accountSlot: slot },
                                     data: {
-                                        purpose: slMode === 'BREAKEVEN' ? 'EXIT_BREAKEVEN' : 'EXIT_INITIAL_SL',
+                                        purpose: 'EXIT_INITIAL_SL',
                                         requestedPrice: limitStr,
                                     },
                                 });
@@ -727,10 +810,12 @@ export class OrderExecutionEngine {
             }
         }
         const alreadyCovered = pendingSlOrders.reduce((sum, o) => sum + Math.max(0, Number(o.qty ?? 0)), 0);
+        const previouslyDispatchedSlQty = await this.getPreviouslyDispatchedSlQty(orderBook, slot, params.tradingDate, params.contract.exchange, params.contract.tradingSymbol);
+        const accountedQty = Math.max(alreadyCovered, previouslyDispatchedSlQty);
         if (liveNetQtyCap <= 0 || invalidForLtp) {
             return { alreadyCovered, newlyPlacedOrders: 0, failedSlices: 0 };
         }
-        const missingQty = Math.max(0, liveNetQtyCap - alreadyCovered);
+        const missingQty = Math.max(0, liveNetQtyCap - accountedQty);
         if (missingQty <= 0) {
             return { alreadyCovered, newlyPlacedOrders: 0, failedSlices: 0 };
         }
@@ -767,10 +852,36 @@ export class OrderExecutionEngine {
         if (params.tradingMode === 'PAPER' || params.openQuantity <= 0) {
             return { modifiedCount: 0, failedCount: 0 };
         }
+        if (this.breakevenSyncedPositions.has(params.positionId)) {
+            return { modifiedCount: 0, failedCount: 0 };
+        }
         const slot = params.accountSlot ?? 1;
         const { client, session } = this.getSlotContext(slot);
         if (!session)
             return { modifiedCount: 0, failedCount: 0 };
+        if (params.tradingDate) {
+            try {
+                const existingBeOrders = await prisma.orders.findMany({
+                    where: {
+                        accountSlot: slot,
+                        tradingDate: params.tradingDate,
+                        brokerTradingSymbol: params.contract.tradingSymbol,
+                        transactionType: 'SELL',
+                        priceType: 'SL-LMT',
+                        purpose: 'EXIT_BREAKEVEN',
+                        status: { in: ['OPEN', 'PARTIALLY_FILLED', 'COMPLETE', 'CANCELLED'] },
+                    },
+                    select: { id: true },
+                });
+                if (existingBeOrders.length > 0) {
+                    this.breakevenSyncedPositions.add(params.positionId);
+                    return { modifiedCount: 0, failedCount: 0 };
+                }
+            }
+            catch {
+                // Ignore in DB-less unit tests
+            }
+        }
         let modifiedCount = 0;
         let failedCount = 0;
         try {
@@ -846,16 +957,31 @@ export class OrderExecutionEngine {
                         await auditLogger.log('WARNING', 'BREAKEVEN', `[ACC ${slot}] MYNT ModifyOrder error for ${o.norenordno}: ${err instanceof Error ? err.message : String(err)}`, { positionId: params.positionId, accountSlot: slot, norenordno: o.norenordno });
                     }
                 }
+                // Only send/modify breakeven once per position
+                this.breakevenSyncedPositions.add(params.positionId);
                 await auditLogger.log(failedCount === 0 ? 'SUCCESS' : 'WARNING', 'BREAKEVEN', `[ACC ${slot}] MYNT SL-LMT moved to Breakeven for ${params.contract.tradingSymbol}: ${modifiedCount}/${pendingSlOrders.length} slice(s) modified to trigger ₹${triggerStr}, limit ₹${limitStr}`, { positionId: params.positionId, accountSlot: slot, modifiedCount, failedCount });
                 return { modifiedCount, failedCount };
             }
-            // No resting SL orders found on MYNT (e.g. after restart) -> verify broker netqty and place fresh BE SL-LMT
+            // No active SL orders on MYNT right now:
+            // If Initial SL WAS previously sent and removed manually by user -> DO NOT re-send fresh BE orders!
+            // Same if ENTRY BUY orders are still pending.
+            const previouslyDispatchedSlQty = await this.getPreviouslyDispatchedSlQty(orderBook, slot, params.tradingDate, params.contract.exchange, params.contract.tradingSymbol);
+            const hasPendingBuys = await this.hasPendingBuyOrders(orderBook, slot, params.tradingDate, params.contract.exchange, params.contract.tradingSymbol);
+            this.breakevenSyncedPositions.add(params.positionId);
+            if (previouslyDispatchedSlQty > 0) {
+                await auditLogger.log('INFO', 'BREAKEVEN', `[ACC ${slot}] Skipped placing fresh MYNT Breakeven SL for ${params.contract.tradingSymbol}: previous MYNT SL was removed manually or already executed.`, { positionId: params.positionId, accountSlot: slot, previouslyDispatchedSlQty });
+                return { modifiedCount: 0, failedCount: 0 };
+            }
+            if (hasPendingBuys) {
+                return { modifiedCount: 0, failedCount: 0 };
+            }
             const effectiveQty = brokerNetQty ?? 0;
             const qtyToProtect = Math.min(params.openQuantity, effectiveQty);
             if (qtyToProtect > 0) {
                 const placed = await this.placeBrokerStopLossSlicesUnlocked({
                     accountSlot: slot,
                     tradingMode: params.tradingMode,
+                    tradingDate: params.tradingDate,
                     positionId: params.positionId,
                     contract: params.contract,
                     quantity: qtyToProtect,

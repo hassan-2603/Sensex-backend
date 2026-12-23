@@ -461,4 +461,174 @@ describe('Strict < 10 Orders/Sec Rate Limiter & Zebu MYNT Resting SL Sync', () =
     expect(beSkip.failedCount).toBe(0);
     expect(modInvalidCalls).toHaveLength(0);
   });
+
+  it('waits until no pending BUY remains, places SL only once per quantity, and never re-sends manually removed Initial or Breakeven SL', async () => {
+    const orderBook: Array<{
+      norenordno: string;
+      exch: string;
+      tsym: string;
+      qty: string;
+      trantype: 'B' | 'S';
+      prctyp: string;
+      trgprc?: string;
+      prc?: string;
+      status: string;
+      prd: string;
+    }> = [
+      { norenordno: 'BUY_1', exch: 'BFO', tsym: 'SENSEX26D1784500PE', qty: '1000', trantype: 'B', prctyp: 'LMT', status: 'COMPLETE', prd: 'M' },
+      { norenordno: 'BUY_2', exch: 'BFO', tsym: 'SENSEX26D1784500PE', qty: '500', trantype: 'B', prctyp: 'LMT', status: 'OPEN', prd: 'M' },
+    ];
+    const placedQtys: string[] = [];
+    const modifiedIds: string[] = [];
+    let slSeq = 1;
+
+    const mockBroker = {
+      placeOrder: vi.fn(async (p) => {
+        const id = `SL_${slSeq++}`;
+        placedQtys.push(p.qty);
+        orderBook.push({
+          norenordno: id,
+          exch: p.exch,
+          tsym: p.tsym,
+          qty: p.qty,
+          trantype: p.trantype,
+          prctyp: p.prctyp,
+          trgprc: p.trgprc,
+          prc: p.prc,
+          status: 'TRIGGER_PENDING',
+          prd: p.prd,
+        });
+        return { stat: 'Ok' as const, norenordno: id };
+      }),
+      modifyOrder: vi.fn(async (p) => {
+        modifiedIds.push(p.norenordno);
+        const o = orderBook.find((x) => x.norenordno === p.norenordno);
+        if (o) {
+          o.trgprc = p.trgprc;
+          o.prc = p.prc;
+        }
+        return { stat: 'Ok' as const, result: p.norenordno };
+      }),
+      getOrderBook: vi.fn(async () => orderBook),
+      getPositionBook: vi.fn(async () => [
+        { exch: 'BFO', tsym: 'SENSEX26D1784500PE', netqty: orderBook[1].status === 'COMPLETE' ? '1500' : '1000', lp: '650.00' },
+      ]),
+    } as unknown as IBrokerClient;
+
+    const mockAccount = {
+      getActiveSession: () => ({ clientId: '47000S30', accountId: '47000S30', sessionToken: 'TOK_TEST' }),
+    } as never;
+
+    const engine = new OrderExecutionEngine(mockBroker, mockAccount);
+
+    // 1. BUY_2 is still OPEN -> must NOT place SL yet ("after no pending left")
+    const whilePending = await engine.ensureBrokerStopLossCoverage({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_manual_rule_1',
+      contract: sampleContract,
+      targetQuantity: 1000,
+      stopLossTriggerPrice: new Decimal('250.00'),
+      breakevenActivated: false,
+      productType: 'M',
+    });
+    expect(whilePending.newlyPlacedOrders).toBe(0);
+    expect(placedQtys).toEqual([]);
+
+    // 2. BUY_2 completes -> NO pending BUY left -> places 1 SL batch covering 1500 qty (1000 + 500)
+    orderBook[1].status = 'COMPLETE';
+    const afterSettled = await engine.ensureBrokerStopLossCoverage({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_manual_rule_1',
+      contract: sampleContract,
+      targetQuantity: 1500,
+      stopLossTriggerPrice: new Decimal('250.00'),
+      breakevenActivated: false,
+      productType: 'M',
+    });
+    expect(afterSettled.newlyPlacedOrders).toBe(2);
+    expect(placedQtys).toEqual(['1000', '500']);
+
+    // 3. User manually removes/cancels SL_2 (500 qty) on MYNT website -> must NEVER re-send SL_2 again!
+    const sl2 = orderBook.find((o) => o.norenordno === 'SL_2')!;
+    sl2.status = 'CANCELED';
+
+    const afterManualPartialCancel = await engine.ensureBrokerStopLossCoverage({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_manual_rule_1',
+      contract: sampleContract,
+      targetQuantity: 1500,
+      stopLossTriggerPrice: new Decimal('250.00'),
+      breakevenActivated: false,
+      productType: 'M',
+    });
+    expect(afterManualPartialCancel.newlyPlacedOrders).toBe(0);
+    expect(placedQtys).toEqual(['1000', '500']);
+
+    // 4. +30% Breakeven activates -> modifies ONLY the remaining active SL_1 ONCE, does NOT recreate cancelled SL_2
+    const be1 = await engine.modifyBrokerStopLossToBreakeven({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_manual_rule_1',
+      contract: sampleContract,
+      openQuantity: 1500,
+      breakevenPrice: new Decimal('500.00'),
+      productType: 'M',
+      currentOptionLtp: new Decimal('650.00'),
+    });
+    expect(be1.modifiedCount).toBe(1);
+    expect(modifiedIds).toEqual(['SL_1']);
+    expect(placedQtys).toEqual(['1000', '500']);
+
+    // 5. User manually removes Breakeven SL_1 on MYNT too -> neither BE nor reconciler re-sends ANY SL order!
+    orderBook.find((o) => o.norenordno === 'SL_1')!.status = 'CANCELED';
+
+    const be2 = await engine.modifyBrokerStopLossToBreakeven({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_manual_rule_1',
+      contract: sampleContract,
+      openQuantity: 1500,
+      breakevenPrice: new Decimal('500.00'),
+      productType: 'M',
+      currentOptionLtp: new Decimal('650.00'),
+    });
+    const covAfterBeCancel = await engine.ensureBrokerStopLossCoverage({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_manual_rule_1',
+      contract: sampleContract,
+      targetQuantity: 1500,
+      stopLossTriggerPrice: new Decimal('500.00'),
+      breakevenActivated: true,
+      productType: 'M',
+    });
+    expect(be2.modifiedCount).toBe(0);
+    expect(covAfterBeCancel.newlyPlacedOrders).toBe(0);
+    expect(modifiedIds).toEqual(['SL_1']);
+    expect(placedQtys).toEqual(['1000', '500']);
+
+    // 6. If ALL Initial SL orders were manually removed BEFORE Breakeven triggered, BE skips placing fresh MYNT orders
+    const orderBook2 = [
+      { norenordno: 'BUY_A', exch: 'BFO', tsym: 'SENSEX26D1784500PE', qty: '1000', trantype: 'B' as const, prctyp: 'LMT', status: 'COMPLETE', prd: 'M' },
+      { norenordno: 'SL_MANUAL_DEL', exch: 'BFO', tsym: 'SENSEX26D1784500PE', qty: '1000', trantype: 'S' as const, prctyp: 'SL-LMT', trgprc: '250.00', prc: '245.00', status: 'CANCELED', prd: 'M' },
+    ];
+    const mockBroker2 = {
+      placeOrder: vi.fn(async () => ({ stat: 'Ok' as const, norenordno: 'SHOULD_NOT_PLACE' })),
+      modifyOrder: vi.fn(async () => ({ stat: 'Ok' as const, result: 'SHOULD_NOT_MOD' })),
+      getOrderBook: vi.fn(async () => orderBook2),
+      getPositionBook: vi.fn(async () => [
+        { exch: 'BFO', tsym: 'SENSEX26D1784500PE', netqty: '1000', lp: '650.00' },
+      ]),
+    } as unknown as IBrokerClient;
+    const engine2 = new OrderExecutionEngine(mockBroker2, mockAccount);
+    const beAfterAllManualDel = await engine2.modifyBrokerStopLossToBreakeven({
+      tradingMode: 'LIVE_AUTO',
+      positionId: 'pos_manual_rule_2',
+      contract: sampleContract,
+      openQuantity: 1000,
+      breakevenPrice: new Decimal('500.00'),
+      productType: 'M',
+      currentOptionLtp: new Decimal('650.00'),
+    });
+    expect(beAfterAllManualDel.modifiedCount).toBe(0);
+    expect(mockBroker2.placeOrder).not.toHaveBeenCalled();
+    expect(mockBroker2.modifyOrder).not.toHaveBeenCalled();
+  });
 });

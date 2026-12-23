@@ -402,6 +402,36 @@ export class ReconciliationService {
             }
             else {
                 restoredPositionId = localMatch.id;
+                // If Initial SL had to wait during entry because some BUY slices were still OPEN,
+                // once NO pending BUY orders remain in OrderBook, trigger onPositionSynced cleanly ONCE
+                // so that Initial MYNT SL-LMT covers the final settled quantity.
+                if (this.onPositionSynced && !localMatch.breakevenActivated && brokerNetQty > 0) {
+                    const hasPendingBuy = brokerPendingOrders.some((o) => o.tsym === bp.tsym && o.trantype === 'B');
+                    if (!hasPendingBuy) {
+                        const hasOrderBookSl = orderBook.some((o) => o.exch === bp.exch &&
+                            o.tsym === bp.tsym &&
+                            o.trantype === 'S' &&
+                            String(o.prctyp ?? '').toUpperCase().startsWith('SL') &&
+                            String(o.status ?? '').toUpperCase() !== 'REJECTED');
+                        if (!hasOrderBookSl) {
+                            await this.onPositionSynced({
+                                positionId: localMatch.id,
+                                accountSlot,
+                                tradingMode: localMatch.tradingMode,
+                                exchange: localMatch.exchange,
+                                token: localMatch.token,
+                                tradingSymbol: localMatch.tradingSymbol,
+                                optionType: localMatch.optionType,
+                                strike: localMatch.strike,
+                                expiry: localMatch.expiry,
+                                lotSize: localMatch.lotSize,
+                                openQuantity: localMatch.openQuantity,
+                                activeStopLoss: new Decimal(localMatch.activeStopLoss.toString()),
+                                breakevenActivated: localMatch.breakevenActivated,
+                            });
+                        }
+                    }
+                }
             }
         }
         for (const lp of finalLocalLivePositions) {
