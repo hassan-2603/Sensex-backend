@@ -212,13 +212,14 @@ export class SensexStrategyEngine extends EventEmitter {
     });
 
     // ATM-Leader Multi-Strike Rule: when MYNT exchange-side SL-LMT closes a leg on BSE,
-    // close that leg in DB, and ONLY if it was the ATM strike, immediately exit remaining sibling legs IN THAT ACCOUNT ONLY.
+    // close that leg in DB, and ONLY if it was actually closed by an SL-LMT order (not a manual profit exit on MYNT)
+    // AND it was the ATM strike, immediately exit remaining sibling legs IN THAT ACCOUNT ONLY.
     this.reconciliation.setOnPositionClosedByBrokerSl(async (info) => {
       const closedPos = await prisma.positions.findUnique({ where: { id: info.positionId } });
       const accountSlot = info.accountSlot ?? closedPos?.accountSlot ?? 1;
       const wasAtm = closedPos ? await this.isAtmPosition(closedPos) : false;
       await this.closePosition(info.positionId, info.exitReason, info.brokerSellAvgPrice ?? undefined);
-      if (wasAtm && !this.isManualSlOverrideActive(info.tradingDate)) {
+      if (wasAtm && info.triggeredByBrokerSlOrder !== false && !this.isManualSlOverrideActive(info.tradingDate)) {
         await this.closeRemainingSiblingPositions(
           info.tradingDate,
           info.positionId,

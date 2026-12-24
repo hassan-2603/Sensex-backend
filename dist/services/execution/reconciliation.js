@@ -478,13 +478,22 @@ export class ReconciliationService {
                     Number(p.netqty ?? 0) === 0 &&
                     Number(p.daysellqty ?? 0) >= lp.openQuantity);
                 if (closedBrokerRow && this.onPositionClosedByBrokerSl) {
-                    const exitReason = lp.breakevenActivated
-                        ? 'BREAKEVEN_STOP_LOSS'
-                        : 'INITIAL_STOP_LOSS';
+                    const closedViaSlOrder = orderBook.some((o) => o.exch === lp.exchange &&
+                        o.tsym === lp.tradingSymbol &&
+                        o.trantype === 'S' &&
+                        String(o.prctyp ?? '').toUpperCase().startsWith('SL') &&
+                        String(o.status ?? '').toUpperCase() === 'COMPLETE');
+                    const exitReason = !closedViaSlOrder
+                        ? 'MANUAL_CLOSE'
+                        : lp.breakevenActivated
+                            ? 'BREAKEVEN_STOP_LOSS'
+                            : 'INITIAL_STOP_LOSS';
                     const sellAvg = closedBrokerRow.daysellavgprc && Number(closedBrokerRow.daysellavgprc) > 0
                         ? new Decimal(closedBrokerRow.daysellavgprc)
                         : null;
-                    await auditLogger.log('INFO', 'RECONCILIATION', `[ACC ${accountSlot}] Detected MYNT exchange-side SL fill for ${lp.tradingSymbol} (daysellqty=${closedBrokerRow.daysellqty}, avg=₹${sellAvg?.toFixed(2) ?? 'N/A'}). Closing leg & triggering linked exit for any remaining open sibling legs in Account ${accountSlot}.`, { accountSlot, positionId: lp.id, exitReason }, tradingDate);
+                    await auditLogger.log('INFO', 'RECONCILIATION', closedViaSlOrder
+                        ? `[ACC ${accountSlot}] Detected MYNT exchange-side SL fill for ${lp.tradingSymbol} (daysellqty=${closedBrokerRow.daysellqty}, avg=₹${sellAvg?.toFixed(2) ?? 'N/A'}). Closing leg & triggering linked exit for any remaining open sibling legs in Account ${accountSlot}.`
+                        : `[ACC ${accountSlot}] Detected manual/broker exit for ${lp.tradingSymbol} (daysellqty=${closedBrokerRow.daysellqty}, avg=₹${sellAvg?.toFixed(2) ?? 'N/A'}, no completed SL-LMT). Syncing DB close without interfering with other open legs.`, { accountSlot, positionId: lp.id, exitReason, closedViaSlOrder }, tradingDate);
                     await this.onPositionClosedByBrokerSl({
                         positionId: lp.id,
                         accountSlot,
@@ -492,6 +501,7 @@ export class ReconciliationService {
                         tradingSymbol: lp.tradingSymbol,
                         exitReason,
                         brokerSellAvgPrice: sellAvg,
+                        triggeredByBrokerSlOrder: closedViaSlOrder,
                     });
                     continue;
                 }
